@@ -1,0 +1,9 @@
+node_modules
+.env
+.env.local
+.env.*.local
+.git
+uploads
+temp
+*.log
+# Cache bust 1767919639

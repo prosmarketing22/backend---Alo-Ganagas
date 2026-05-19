@@ -1,0 +1,246 @@
+const repartidorModel = require('../models/repartidorModel');
+
+/**
+ * Obtener resumen del día del repartidor
+ * GET /api/repartidor/summary
+ */
+const getSummary = async (req, res) => {
+  try {
+    const userId = req.user?.id;
+    const { date } = req.query;
+
+    const summary = await repartidorModel.getDailySummary(userId, date);
+    res.json({ success: true, data: summary });
+  } catch (error) {
+    console.error('Error en getSummary repartidor:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Obtener préstamos pendientes
+ * GET /api/repartidor/loans/pending
+ */
+const getPendingLoans = async (req, res) => {
+  try {
+    const loans = await repartidorModel.getPendingLoans();
+    res.json({ success: true, data: loans });
+  } catch (error) {
+    console.error('Error en getPendingLoans:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Buscar préstamos por término
+ * GET /api/repartidor/loans/search?q=termino
+ */
+const searchLoans = async (req, res) => {
+  try {
+    const { q } = req.query;
+
+    if (!q || q.trim().length < 2) {
+      return res.status(400).json({
+        success: false,
+        message: 'El término de búsqueda debe tener al menos 2 caracteres'
+      });
+    }
+
+    const loans = await repartidorModel.searchLoans(q.trim());
+    res.json({ success: true, data: loans });
+  } catch (error) {
+    console.error('Error en searchLoans:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Obtener almacenes activos para devolución
+ * GET /api/repartidor/warehouses
+ */
+const getActiveWarehouses = async (req, res) => {
+  try {
+    const warehouses = await repartidorModel.getActiveWarehouses();
+    res.json({ success: true, data: warehouses });
+  } catch (error) {
+    console.error('Error en getActiveWarehouses:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Registrar devolución de préstamos
+ * POST /api/repartidor/loans/return
+ * Body: { customer_id, warehouse_id, returns: [{product_id, quantity_returned}], notes }
+ */
+const registerReturn = async (req, res) => {
+  try {
+    const userId = req.user?.id;
+    const { customer_id, warehouse_id, returns, notes } = req.body;
+
+    if (!customer_id) {
+      return res.status(400).json({
+        success: false,
+        message: 'Debe especificar el ID del cliente'
+      });
+    }
+
+    if (!returns || !Array.isArray(returns) || returns.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Debe especificar los productos a devolver'
+      });
+    }
+
+    const result = await repartidorModel.registerLoanReturn(
+      customer_id,
+      returns,
+      notes,
+      userId,
+      warehouse_id || null
+    );
+
+    res.json({
+      success: true,
+      message: result.message,
+      data: result.returned_items
+    });
+  } catch (error) {
+    console.error('Error en registerReturn:', error);
+    res.status(400).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Obtener historial de préstamos de un cliente
+ * GET /api/repartidor/loans/customer/:customerId/history
+ */
+const getCustomerLoanHistory = async (req, res) => {
+  try {
+    const { customerId } = req.params;
+    const { limit } = req.query;
+
+    const history = await repartidorModel.getCustomerLoanHistory(
+      customerId,
+      limit ? parseInt(limit) : 20
+    );
+
+    res.json({ success: true, data: history });
+  } catch (error) {
+    console.error('Error en getCustomerLoanHistory:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Obtener mantenimientos programados del técnico
+ * GET /api/repartidor/maintenance/my-schedules?date=YYYY-MM-DD
+ */
+const getMySchedules = async (req, res) => {
+  try {
+    const technicianId = req.user?.id;
+    const { date } = req.query;
+
+    const schedules = await repartidorModel.getMySchedules(technicianId, date);
+    res.json({ success: true, data: schedules });
+  } catch (error) {
+    console.error('Error en getMySchedules:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Iniciar servicio de mantenimiento
+ * PUT /api/repartidor/maintenance/:id/start
+ */
+const startService = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const technicianId = req.user?.id;
+
+    const result = await repartidorModel.startService(id, technicianId);
+    res.json({ success: true, message: result.message, data: { service_id: result.service_id } });
+  } catch (error) {
+    console.error('Error en startService:', error);
+    res.status(400).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Completar servicio de mantenimiento
+ * POST /api/repartidor/maintenance/:id/complete
+ * Body: { observations, parts_used, photos, customer_signature, service_rating }
+ */
+const completeService = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const technicianId = req.user?.id;
+    const serviceData = req.body;
+
+    const result = await repartidorModel.completeService(id, technicianId, serviceData);
+    res.json({
+      success: true,
+      message: result.message,
+      data: {
+        service_id: result.service_id,
+        duration_minutes: result.duration_minutes
+      }
+    });
+  } catch (error) {
+    console.error('Error en completeService:', error);
+    res.status(400).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Obtener mantenimientos disponibles para autoasignacion
+ * GET /api/repartidor/maintenance/available
+ */
+const getAvailableSchedules = async (req, res) => {
+  try {
+    const schedules = await repartidorModel.getAvailableSchedules();
+    res.json({ success: true, data: schedules });
+  } catch (error) {
+    console.error('Error en getAvailableSchedules:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Autoasignacion de mantenimiento por repartidor
+ * PUT /api/repartidor/maintenance/:id/self-assign
+ */
+const selfAssignSchedule = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const technicianId = req.user?.id;
+
+    if (!technicianId) {
+      return res.status(401).json({ success: false, message: 'Usuario no autenticado' });
+    }
+
+    const schedule = await repartidorModel.selfAssignSchedule(id, technicianId);
+    res.json({
+      success: true,
+      data: schedule,
+      message: 'Mantenimiento asignado exitosamente'
+    });
+  } catch (error) {
+    console.error('Error en selfAssignSchedule:', error);
+    res.status(400).json({ success: false, message: error.message });
+  }
+};
+
+module.exports = {
+  getSummary,
+  getPendingLoans,
+  searchLoans,
+  registerReturn,
+  getCustomerLoanHistory,
+  getActiveWarehouses,
+  getMySchedules,
+  startService,
+  completeService,
+  getAvailableSchedules,
+  selfAssignSchedule
+};

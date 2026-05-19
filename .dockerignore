@@ -1,0 +1,13 @@
+node_modules
+npm-debug.log*
+.env
+.env.local
+.env.*.local
+__tests__
+jest.config.js
+nodemon.json
+.git
+.gitignore
+railway.json
+README.md
+*.md

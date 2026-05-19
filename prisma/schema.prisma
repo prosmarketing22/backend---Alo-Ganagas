@@ -1,0 +1,1287 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model attendances {
+  id                                 Int       @id @default(autoincrement())
+  user_id                            Int
+  attendance_date                    DateTime  @db.Date
+  check_in_time                      DateTime? @db.Time(6)
+  check_out_time                     DateTime? @db.Time(6)
+  attendance_type                    String    @db.VarChar(20)
+  notes                              String?   @db.VarChar(255)
+  status                             String    @default("active") @db.VarChar(20)
+  user_id_registration               Int?
+  date_time_registration             DateTime? @default(now()) @db.Timestamptz(6)
+  user_id_modification               Int?
+  date_time_modification             DateTime? @db.Timestamptz(6)
+  is_closed                          Boolean   @default(false)
+  closed_at                          DateTime? @db.Timestamptz(6)
+  closed_by                          Int?
+  users_attendances_closed_byTousers users?    @relation("attendances_closed_byTousers", fields: [closed_by], references: [id], map: "fk_attendances_closed_by_users")
+  users_attendances_user_idTousers   users     @relation("attendances_user_idTousers", fields: [user_id], references: [id], onDelete: Cascade, map: "fk_attendances_user")
+
+  @@unique([user_id, attendance_date], map: "uq_attendances_user_date")
+  @@index([attendance_date], map: "idx_attendances_date")
+  @@index([is_closed], map: "idx_attendances_is_closed")
+  @@index([attendance_type], map: "idx_attendances_type")
+  @@index([user_id, attendance_date, is_closed], map: "idx_attendances_user_date_closed")
+  @@index([user_id], map: "idx_attendances_user_id")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model bank_accounts {
+  id                                              Int                    @id @default(autoincrement())
+  payment_method_config_id                        Int
+  bank_name                                       String                 @db.VarChar(100)
+  account_type                                    String                 @db.VarChar(30)
+  account_number                                  String                 @db.VarChar(30)
+  cci_number                                      String?                @db.VarChar(25)
+  holder_name                                     String                 @db.VarChar(100)
+  holder_dni                                      String?                @db.VarChar(15)
+  display_order                                   Int                    @default(0)
+  status                                          String                 @default("active") @db.VarChar(20)
+  user_id_registration                            Int?
+  date_time_registration                          DateTime?              @default(now()) @db.Timestamptz(6)
+  user_id_modification                            Int?
+  date_time_modification                          DateTime?              @db.Timestamptz(6)
+  payment_method_configs                          payment_method_configs @relation(fields: [payment_method_config_id], references: [id], onDelete: Cascade, map: "fk_bank_accounts_payment_method")
+  users_bank_accounts_user_id_modificationTousers users?                 @relation("bank_accounts_user_id_modificationTousers", fields: [user_id_modification], references: [id], map: "fk_bank_accounts_user_mod")
+  users_bank_accounts_user_id_registrationTousers users?                 @relation("bank_accounts_user_id_registrationTousers", fields: [user_id_registration], references: [id], map: "fk_bank_accounts_user_reg")
+
+  @@index([bank_name], map: "idx_bank_accounts_bank_name")
+  @@index([display_order], map: "idx_bank_accounts_display_order")
+  @@index([payment_method_config_id], map: "idx_bank_accounts_payment_method_id")
+  @@index([status], map: "idx_bank_accounts_status")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model brands {
+  id                     Int                    @id @default(autoincrement())
+  name                   String                 @unique @db.VarChar(100)
+  description            String?                @db.VarChar(255)
+  status                 String                 @default("active") @db.VarChar(20)
+  user_id_registration   Int?
+  date_time_registration DateTime?              @default(now()) @db.Timestamptz(6)
+  user_id_modification   Int?
+  date_time_modification DateTime?              @db.Timestamptz(6)
+  product_type           String                 @default("BALON_GAS") @db.VarChar(20)
+  products               products[]
+  startup_bonus_scales   startup_bonus_scales[]
+
+  @@index([name], map: "idx_brands_name")
+  @@index([product_type], map: "idx_brands_product_type")
+  @@index([status], map: "idx_brands_status")
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model cash_register_balances {
+  id                                                       Int            @id @default(autoincrement())
+  cash_register_id                                         Int
+  payment_method                                           String         @db.VarChar(30)
+  opening_amount                                           Decimal?       @default(0) @db.Decimal(10, 2)
+  sales_amount                                             Decimal?       @default(0) @db.Decimal(10, 2)
+  expenses_amount                                          Decimal?       @default(0) @db.Decimal(10, 2)
+  expected_amount                                          Decimal?       @default(0) @db.Decimal(10, 2)
+  actual_amount                                            Decimal?       @db.Decimal(10, 2)
+  difference                                               Decimal?       @default(0) @db.Decimal(10, 2)
+  status                                                   String?        @default("active") @db.VarChar(20)
+  user_id_registration                                     Int?
+  date_time_registration                                   DateTime?      @default(now()) @db.Timestamptz(6)
+  user_id_modification                                     Int?
+  date_time_modification                                   DateTime?      @db.Timestamptz(6)
+  cash_registers                                           cash_registers @relation(fields: [cash_register_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  users_cash_register_balances_user_id_modificationTousers users?         @relation("cash_register_balances_user_id_modificationTousers", fields: [user_id_modification], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users_cash_register_balances_user_id_registrationTousers users?         @relation("cash_register_balances_user_id_registrationTousers", fields: [user_id_registration], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([cash_register_id, payment_method])
+  @@index([cash_register_id], map: "idx_cash_register_balances_cash_id")
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model cash_register_expenses {
+  id                                                       Int                @id @default(autoincrement())
+  cash_register_id                                         Int
+  category_id                                              Int
+  payment_method                                           String             @db.VarChar(30)
+  amount                                                   Decimal            @db.Decimal(10, 2)
+  description                                              String?            @db.VarChar(255)
+  voucher_path                                             String?            @db.VarChar(500)
+  expense_date                                             DateTime?          @default(now()) @db.Timestamptz(6)
+  status                                                   String?            @default("active") @db.VarChar(20)
+  user_id_registration                                     Int?
+  date_time_registration                                   DateTime?          @default(now()) @db.Timestamptz(6)
+  user_id_modification                                     Int?
+  date_time_modification                                   DateTime?          @db.Timestamptz(6)
+  cash_registers                                           cash_registers     @relation(fields: [cash_register_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  expense_categories                                       expense_categories @relation(fields: [category_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users_cash_register_expenses_user_id_modificationTousers users?             @relation("cash_register_expenses_user_id_modificationTousers", fields: [user_id_modification], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users_cash_register_expenses_user_id_registrationTousers users?             @relation("cash_register_expenses_user_id_registrationTousers", fields: [user_id_registration], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([cash_register_id], map: "idx_cash_register_expenses_cash_id")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model cash_register_observations {
+  id               Int            @id @default(autoincrement())
+  cash_register_id Int
+  observation_type String         @db.VarChar(20)
+  message          String
+  created_by       Int
+  created_at       DateTime?      @default(now()) @db.Timestamptz(6)
+  status           String?        @default("active") @db.VarChar(20)
+  cash_registers   cash_registers @relation(fields: [cash_register_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  users            users          @relation(fields: [created_by], references: [id], onDelete: NoAction, onUpdate: NoAction)
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model cash_registers {
+  id                                               Int                          @id @default(autoincrement())
+  register_number                                  String                       @unique @db.VarChar(20)
+  user_id                                          Int
+  open_date                                        DateTime                     @db.Date
+  open_time                                        DateTime                     @default(now()) @db.Timestamptz(6)
+  close_time                                       DateTime?                    @db.Timestamptz(6)
+  register_status                                  String?                      @default("ABIERTA") @db.VarChar(20)
+  total_expected                                   Decimal?                     @default(0) @db.Decimal(10, 2)
+  total_actual                                     Decimal?                     @default(0) @db.Decimal(10, 2)
+  total_difference                                 Decimal?                     @default(0) @db.Decimal(10, 2)
+  total_sales                                      Decimal?                     @default(0) @db.Decimal(10, 2)
+  total_expenses                                   Decimal?                     @default(0) @db.Decimal(10, 2)
+  orders_count                                     Int?                         @default(0)
+  closing_notes                                    String?
+  approved_by                                      Int?
+  approved_at                                      DateTime?                    @db.Timestamptz(6)
+  approval_notes                                   String?
+  status                                           String?                      @default("active") @db.VarChar(20)
+  user_id_registration                             Int?
+  date_time_registration                           DateTime?                    @default(now()) @db.Timestamptz(6)
+  user_id_modification                             Int?
+  date_time_modification                           DateTime?                    @db.Timestamptz(6)
+  cash_register_balances                           cash_register_balances[]
+  cash_register_expenses                           cash_register_expenses[]
+  cash_register_observations                       cash_register_observations[]
+  users_cash_registers_approved_byTousers          users?                       @relation("cash_registers_approved_byTousers", fields: [approved_by], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users_cash_registers_user_idTousers              users                        @relation("cash_registers_user_idTousers", fields: [user_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users_cash_registers_user_id_modificationTousers users?                       @relation("cash_registers_user_id_modificationTousers", fields: [user_id_modification], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users_cash_registers_user_id_registrationTousers users?                       @relation("cash_registers_user_id_registrationTousers", fields: [user_id_registration], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  orders                                           orders[]
+
+  @@index([open_date], map: "idx_cash_registers_open_date")
+  @@index([register_status], map: "idx_cash_registers_status")
+  @@index([user_id], map: "idx_cash_registers_user_id")
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model configurations {
+  id                     Int       @id @default(autoincrement())
+  key                    String    @unique @db.VarChar(50)
+  value                  String    @db.VarChar(255)
+  description            String?   @db.VarChar(255)
+  status                 String    @default("active") @db.VarChar(20)
+  user_id_registration   Int?
+  date_time_registration DateTime? @default(now()) @db.Timestamptz(6)
+  user_id_modification   Int?
+  date_time_modification DateTime? @db.Timestamptz(6)
+
+  @@index([key], map: "idx_configurations_key")
+  @@index([status], map: "idx_configurations_status")
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model credit_collection_assignments {
+  id                                                              Int                           @id @default(autoincrement())
+  customer_id                                                     Int
+  assigned_to                                                     Int
+  assigned_at                                                     DateTime?                     @default(now()) @db.Timestamptz(6)
+  expires_at                                                      DateTime?                     @db.Timestamptz(6)
+  status                                                          String?                       @default("PENDIENTE") @db.VarChar(20)
+  collected_amount                                                Decimal?                      @db.Decimal(10, 2)
+  collection_transaction_id                                       Int?
+  notes                                                           String?                       @db.VarChar(500)
+  user_id_registration                                            Int?
+  date_time_registration                                          DateTime?                     @default(now()) @db.Timestamptz(6)
+  users_credit_collection_assignments_assigned_toTousers          users                         @relation("credit_collection_assignments_assigned_toTousers", fields: [assigned_to], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_cca_assigned_to")
+  customers                                                       customers                     @relation(fields: [customer_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_cca_customer")
+  customer_credit_transactions                                    customer_credit_transactions? @relation(fields: [collection_transaction_id], references: [id], onUpdate: NoAction, map: "fk_cca_transaction")
+  users_credit_collection_assignments_user_id_registrationTousers users?                        @relation("credit_collection_assignments_user_id_registrationTousers", fields: [user_id_registration], references: [id], onUpdate: NoAction, map: "fk_cca_user_registration")
+
+  @@index([assigned_at(sort: Desc)], map: "idx_cca_assigned_at")
+  @@index([assigned_to, status], map: "idx_cca_assigned_status")
+  @@index([assigned_to], map: "idx_cca_assigned_to")
+  @@index([customer_id], map: "idx_cca_customer_id")
+  @@index([expires_at], map: "idx_cca_expires_at")
+  @@index([status], map: "idx_cca_status")
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model customer_credit_transactions {
+  id                                                             Int                             @id @default(autoincrement())
+  customer_id                                                    Int
+  transaction_type                                               enum_credit_transaction_type
+  origin                                                         enum_credit_origin
+  amount                                                         Decimal                         @db.Decimal(10, 2)
+  previous_debt                                                  Decimal                         @db.Decimal(10, 2)
+  new_debt                                                       Decimal                         @db.Decimal(10, 2)
+  order_id                                                       Int?
+  description                                                    String?                         @db.VarChar(500)
+  voucher_path                                                   String?                         @db.VarChar(500)
+  collected_by                                                   Int?
+  collection_date                                                DateTime?                       @db.Timestamptz(6)
+  payment_method                                                 String?                         @db.VarChar(30)
+  status                                                         String?                         @default("active") @db.VarChar(20)
+  user_id_registration                                           Int?
+  date_time_registration                                         DateTime?                       @default(now()) @db.Timestamptz(6)
+  user_id_modification                                           Int?
+  date_time_modification                                         DateTime?                       @db.Timestamptz(6)
+  credit_collection_assignments                                  credit_collection_assignments[]
+  users_customer_credit_transactions_collected_byTousers         users?                          @relation("customer_credit_transactions_collected_byTousers", fields: [collected_by], references: [id], onUpdate: NoAction, map: "fk_cct_collected_by")
+  customers                                                      customers                       @relation(fields: [customer_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_cct_customer")
+  orders                                                         orders?                         @relation(fields: [order_id], references: [id], onUpdate: NoAction, map: "fk_cct_order")
+  users_customer_credit_transactions_user_id_modificationTousers users?                          @relation("customer_credit_transactions_user_id_modificationTousers", fields: [user_id_modification], references: [id], onUpdate: NoAction, map: "fk_cct_user_modification")
+  users_customer_credit_transactions_user_id_registrationTousers users?                          @relation("customer_credit_transactions_user_id_registrationTousers", fields: [user_id_registration], references: [id], onUpdate: NoAction, map: "fk_cct_user_registration")
+
+  @@index([collected_by], map: "idx_cct_collected_by")
+  @@index([collection_date], map: "idx_cct_collection_date")
+  @@index([customer_id], map: "idx_cct_customer_id")
+  @@index([customer_id, status, date_time_registration(sort: Desc)], map: "idx_cct_customer_status_date")
+  @@index([date_time_registration(sort: Desc)], map: "idx_cct_date_registration")
+  @@index([order_id], map: "idx_cct_order_id")
+  @@index([origin], map: "idx_cct_origin")
+  @@index([payment_method], map: "idx_cct_payment_method")
+  @@index([status], map: "idx_cct_status")
+  @@index([transaction_type], map: "idx_cct_transaction_type")
+}
+
+model customer_loan_returns {
+  id                     Int            @id @default(autoincrement())
+  customer_loan_id       Int
+  customer_id            Int
+  quantity_returned      Int
+  returned_by            Int
+  notes                  String?
+  status                 String?        @default("active") @db.VarChar(20)
+  user_id_registration   Int?
+  date_time_registration DateTime?      @default(now()) @db.Timestamptz(6)
+  user_id_modification   Int?
+  date_time_modification DateTime?      @db.Timestamptz(6)
+  warehouse_id           Int?
+  customers              customers      @relation(fields: [customer_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_customer_loan_returns_customer")
+  customer_loans         customer_loans @relation(fields: [customer_loan_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_customer_loan_returns_loan")
+  warehouses             warehouses?    @relation(fields: [warehouse_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_customer_loan_returns_warehouse")
+
+  @@index([customer_id], map: "idx_customer_loan_returns_customer_id")
+  @@index([customer_loan_id], map: "idx_customer_loan_returns_loan_id")
+  @@index([date_time_registration], map: "idx_customer_loan_returns_registration")
+  @@index([status], map: "idx_customer_loan_returns_status")
+  @@index([warehouse_id], map: "idx_customer_loan_returns_warehouse_id")
+}
+
+model customer_loans {
+  id                     Int                     @id @default(autoincrement())
+  product_id             Int?
+  customer_id            Int
+  quantity               Int?                    @default(0)
+  quantity_returned      Int?                    @default(0)
+  debt_type              enum_tipo_deuda
+  loan_date              DateTime?               @default(now()) @db.Timestamptz(6)
+  return_date            DateTime?               @db.Timestamptz(6)
+  order_id               Int?
+  notes                  String?                 @db.VarChar(255)
+  status                 Int?                    @default(1)
+  user_id_register       Int?
+  date_time_register     DateTime?               @default(now()) @db.Timestamptz(6)
+  user_id_modification   Int?
+  date_time_modification DateTime?               @db.Timestamptz(6)
+  warehouse_id           Int?
+  container_type         String                  @db.VarChar(20)
+  customer_loan_returns  customer_loan_returns[]
+  customers              customers               @relation(fields: [customer_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_customer_loans_customer")
+  orders                 orders?                 @relation(fields: [order_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_customer_loans_order")
+  products               products?               @relation(fields: [product_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_customer_loans_product")
+  warehouses             warehouses?             @relation(fields: [warehouse_id], references: [id], onDelete: Restrict, map: "fk_customer_loans_warehouse")
+
+  @@index([container_type], map: "idx_cl_container_type")
+  @@index([customer_id], map: "idx_customer_loans_customer_id")
+  @@index([debt_type], map: "idx_customer_loans_debt_type")
+  @@index([loan_date], map: "idx_customer_loans_loan_date")
+  @@index([product_id], map: "idx_customer_loans_product_id")
+  @@index([status], map: "idx_customer_loans_status")
+  @@index([warehouse_id], map: "idx_customer_loans_warehouse_id")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model customers {
+  id                                                                 Int                             @id @default(autoincrement())
+  user_id                                                            Int                             @unique(map: "uq_customers_user_id")
+  dni                                                                String?                         @db.VarChar(15)
+  customer_type                                                      String                          @default("PERSONA_NATURAL") @db.VarChar(20)
+  address                                                            String                          @db.VarChar(255)
+  district                                                           String?                         @db.VarChar(100)
+  reference                                                          String?                         @db.VarChar(255)
+  latitude                                                           Decimal?                        @db.Decimal(10, 8)
+  longitude                                                          Decimal?                        @db.Decimal(11, 8)
+  ganagas_balance                                                    Decimal                         @default(0) @db.Decimal(10, 2)
+  loyalty_level                                                      String                          @default("BRONCE") @db.VarChar(20)
+  credit_limit                                                       Decimal                         @default(0) @db.Decimal(10, 2)
+  pending_debt                                                       Decimal                         @default(0) @db.Decimal(10, 2)
+  referrer_id                                                        Int?
+  first_purchase_date                                                DateTime?                       @db.Timestamptz(6)
+  active_referrals_count                                             Int                             @default(0)
+  ten_referrals_bonus_claimed                                        Boolean                         @default(false)
+  maintenance_purchase_count                                         Int                             @default(0)
+  can_request_maintenance                                            Boolean                         @default(false)
+  last_maintenance_date                                              DateTime?                       @db.Timestamptz(6)
+  status                                                             String                          @default("active") @db.VarChar(20)
+  user_id_registration                                               Int?
+  date_time_registration                                             DateTime?                       @default(now()) @db.Timestamptz(6)
+  user_id_modification                                               Int?
+  date_time_modification                                             DateTime?                       @db.Timestamptz(6)
+  referral_code                                                      String                          @unique @db.VarChar(20)
+  credit_collection_assignments                                      credit_collection_assignments[]
+  customer_credit_transactions                                       customer_credit_transactions[]
+  customer_loan_returns                                              customer_loan_returns[]
+  customer_loans                                                     customer_loans[]
+  customers                                                          customers?                      @relation("customersTocustomers", fields: [referrer_id], references: [id], map: "fk_customers_referrer")
+  other_customers                                                    customers[]                     @relation("customersTocustomers")
+  users                                                              users                           @relation(fields: [user_id], references: [id], onDelete: Cascade, map: "fk_customers_user")
+  cylinder_exchanges                                                 cylinder_exchanges[]
+  ganagas_movements_ganagas_movements_customer_idTocustomers         ganagas_movements[]             @relation("ganagas_movements_customer_idTocustomers")
+  ganagas_movements_ganagas_movements_related_customer_idTocustomers ganagas_movements[]             @relation("ganagas_movements_related_customer_idTocustomers")
+  maintenance_requests                                               maintenance_requests[]
+  maintenance_schedules                                              maintenance_schedules[]
+  maintenance_services                                               maintenance_services[]
+  orders                                                             orders[]
+  special_prices                                                     special_prices[]
+
+  @@index([customer_type], map: "idx_customers_customer_type")
+  @@index([dni], map: "idx_customers_dni")
+  @@index([loyalty_level], map: "idx_customers_loyalty_level")
+  @@index([referral_code], map: "idx_customers_referral_code")
+  @@index([referrer_id], map: "idx_customers_referrer_id")
+  @@index([status], map: "idx_customers_status")
+  @@index([user_id], map: "idx_customers_user_id")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model cylinder_exchanges {
+  id                      Int                @id @default(autoincrement())
+  order_id                Int
+  order_detail_id         Int?
+  product_id              Int
+  deliverer_id            Int
+  customer_id             Int
+  exchange_type           enum_exchange_type @default(INTERCAMBIO_NORMAL)
+  quantity_delivered      Int                @default(0)
+  quantity_expected       Int                @default(0)
+  quantity_received       Int                @default(0)
+  quantity_extra_returned Int                @default(0)
+  loan_quantity           Int?               @default(0)
+  notes                   String?            @db.VarChar(500)
+  status                  Int?               @default(1)
+  user_id_register        Int?
+  date_time_register      DateTime?          @default(now()) @db.Timestamptz(6)
+  user_id_modification    Int?
+  date_time_modification  DateTime?          @db.Timestamptz(6)
+  customer_loan_id        Int?
+  warehouse_id            Int?
+  customers               customers          @relation(fields: [customer_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_cylinder_exchanges_customer")
+  users                   users              @relation(fields: [deliverer_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_cylinder_exchanges_deliverer")
+  orders                  orders             @relation(fields: [order_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_cylinder_exchanges_order")
+  order_details           order_details?     @relation(fields: [order_detail_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_cylinder_exchanges_order_detail")
+  products                products           @relation(fields: [product_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_cylinder_exchanges_product")
+  warehouses              warehouses?        @relation(fields: [warehouse_id], references: [id], map: "fk_cylinder_exchanges_warehouse")
+
+  @@index([customer_id], map: "idx_cylinder_exchanges_customer_id")
+  @@index([customer_loan_id], map: "idx_cylinder_exchanges_customer_loan_id")
+  @@index([date_time_register(sort: Desc)], map: "idx_cylinder_exchanges_date")
+  @@index([deliverer_id, date_time_register(sort: Desc)], map: "idx_cylinder_exchanges_deliverer_date")
+  @@index([deliverer_id], map: "idx_cylinder_exchanges_deliverer_id")
+  @@index([exchange_type], map: "idx_cylinder_exchanges_exchange_type")
+  @@index([order_detail_id], map: "idx_cylinder_exchanges_order_detail_id")
+  @@index([order_id], map: "idx_cylinder_exchanges_order_id")
+  @@index([product_id], map: "idx_cylinder_exchanges_product_id")
+  @@index([status], map: "idx_cylinder_exchanges_status")
+  @@index([warehouse_id], map: "idx_cylinder_exchanges_warehouse_id")
+}
+
+model empty_container_stock {
+  id             Int        @id @default(autoincrement())
+  container_type String     @db.VarChar(20)
+  warehouse_id   Int
+  empty_stock    Int        @default(0)
+  updated_at     DateTime?  @default(now()) @db.Timestamp(6)
+  warehouses     warehouses @relation(fields: [warehouse_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@unique([container_type, warehouse_id])
+  @@index([container_type, warehouse_id], map: "idx_ecs_type_warehouse")
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model expense_categories {
+  id                                                   Int                      @id @default(autoincrement())
+  name                                                 String                   @db.VarChar(100)
+  description                                          String?                  @db.VarChar(255)
+  is_active                                            Boolean?                 @default(true)
+  display_order                                        Int?                     @default(0)
+  status                                               String?                  @default("active") @db.VarChar(20)
+  user_id_registration                                 Int?
+  date_time_registration                               DateTime?                @default(now()) @db.Timestamptz(6)
+  user_id_modification                                 Int?
+  date_time_modification                               DateTime?                @db.Timestamptz(6)
+  cash_register_expenses                               cash_register_expenses[]
+  users_expense_categories_user_id_modificationTousers users?                   @relation("expense_categories_user_id_modificationTousers", fields: [user_id_modification], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users_expense_categories_user_id_registrationTousers users?                   @relation("expense_categories_user_id_registrationTousers", fields: [user_id_registration], references: [id], onDelete: NoAction, onUpdate: NoAction)
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model ganagas_movements {
+  id                                                         Int             @id @default(autoincrement())
+  customer_id                                                Int
+  bonus_type                                                 enum_bonus_type
+  amount                                                     Decimal         @db.Decimal(10, 2)
+  previous_balance                                           Decimal         @db.Decimal(10, 2)
+  new_balance                                                Decimal         @db.Decimal(10, 2)
+  order_id                                                   Int?
+  related_customer_id                                        Int?
+  description                                                String?         @db.VarChar(255)
+  status                                                     Int?            @default(1)
+  user_id_register                                           Int?
+  date_time_register                                         DateTime?       @default(now()) @db.Timestamptz(6)
+  user_id_modification                                       Int?
+  date_time_modification                                     DateTime?       @db.Timestamptz(6)
+  customers_ganagas_movements_customer_idTocustomers         customers       @relation("ganagas_movements_customer_idTocustomers", fields: [customer_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_ganagas_movements_customer")
+  orders                                                     orders?         @relation(fields: [order_id], references: [id], onUpdate: NoAction, map: "fk_ganagas_movements_order")
+  customers_ganagas_movements_related_customer_idTocustomers customers?      @relation("ganagas_movements_related_customer_idTocustomers", fields: [related_customer_id], references: [id], onUpdate: NoAction, map: "fk_ganagas_movements_related")
+
+  @@index([bonus_type], map: "idx_ganagas_movements_bonus_type")
+  @@index([customer_id], map: "idx_ganagas_movements_customer_id")
+  @@index([order_id], map: "idx_ganagas_movements_order_id")
+  @@index([status], map: "idx_ganagas_movements_status")
+}
+
+model inventory_movements {
+  id                                                                  Int                   @id @default(autoincrement())
+  product_id                                                          Int
+  warehouse_id                                                        Int?
+  movement_type                                                       enum_tipo_movimiento
+  quantity                                                            Decimal               @default(0) @db.Decimal(10, 2)
+  quantity_full                                                       Int                   @default(0)
+  quantity_empty                                                      Int                   @default(0)
+  previous_stock                                                      Decimal               @default(0) @db.Decimal(10, 2)
+  new_stock                                                           Decimal               @default(0) @db.Decimal(10, 2)
+  supplier_id                                                         Int?
+  order_id                                                            Int?
+  reason                                                              String?               @db.VarChar(255)
+  reference_document                                                  String?               @db.VarChar(50)
+  status                                                              Int                   @default(1)
+  user_id_register                                                    Int?
+  date_time_register                                                  DateTime?             @default(now()) @db.Timestamptz(6)
+  user_id_modification                                                Int?
+  date_time_modification                                              DateTime?             @db.Timestamptz(6)
+  destination_warehouse_id                                            Int?
+  related_movement_id                                                 Int?
+  warehouses_inventory_movements_destination_warehouse_idTowarehouses warehouses?           @relation("inventory_movements_destination_warehouse_idTowarehouses", fields: [destination_warehouse_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_inventory_movements_destination_warehouse")
+  orders                                                              orders?               @relation(fields: [order_id], references: [id], onUpdate: NoAction, map: "fk_inventory_movements_order")
+  inventory_movements                                                 inventory_movements?  @relation("inventory_movementsToinventory_movements", fields: [related_movement_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_inventory_movements_related_movement")
+  other_inventory_movements                                           inventory_movements[] @relation("inventory_movementsToinventory_movements")
+  products                                                            products              @relation(fields: [product_id], references: [id], onUpdate: NoAction)
+  suppliers                                                           suppliers?            @relation(fields: [supplier_id], references: [id], onUpdate: NoAction)
+  warehouses_inventory_movements_warehouse_idTowarehouses             warehouses?           @relation("inventory_movements_warehouse_idTowarehouses", fields: [warehouse_id], references: [id], onUpdate: NoAction)
+
+  @@index([destination_warehouse_id], map: "idx_inventory_movements_destination_warehouse")
+  @@index([related_movement_id], map: "idx_inventory_movements_related_movement")
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model maintenance_requests {
+  id                                                     Int                     @id @default(autoincrement())
+  customer_id                                            Int
+  request_number                                         String                  @unique @db.VarChar(20)
+  request_type                                           String                  @db.VarChar(50)
+  description                                            String?
+  priority                                               String?                 @default("NORMAL") @db.VarChar(20)
+  status                                                 String?                 @default("PENDIENTE") @db.VarChar(20)
+  request_datetime                                       DateTime?               @default(now()) @db.Timestamptz(6)
+  scheduled_datetime                                     DateTime?               @db.Timestamptz(6)
+  completed_datetime                                     DateTime?               @db.Timestamptz(6)
+  notes                                                  String?
+  cancellation_reason                                    String?
+  user_id_registration                                   Int?
+  date_time_registration                                 DateTime?               @default(now()) @db.Timestamptz(6)
+  user_id_modification                                   Int?
+  date_time_modification                                 DateTime?               @db.Timestamptz(6)
+  customers                                              customers               @relation(fields: [customer_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users_maintenance_requests_user_id_modificationTousers users?                  @relation("maintenance_requests_user_id_modificationTousers", fields: [user_id_modification], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users_maintenance_requests_user_id_registrationTousers users?                  @relation("maintenance_requests_user_id_registrationTousers", fields: [user_id_registration], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  maintenance_schedules                                  maintenance_schedules[]
+
+  @@index([customer_id], map: "idx_maintenance_requests_customer")
+  @@index([request_datetime(sort: Desc)], map: "idx_maintenance_requests_datetime")
+  @@index([request_number], map: "idx_maintenance_requests_number")
+  @@index([priority], map: "idx_maintenance_requests_priority")
+  @@index([status], map: "idx_maintenance_requests_status")
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model maintenance_schedules {
+  id                                                      Int                    @id @default(autoincrement())
+  request_id                                              Int?
+  customer_id                                             Int
+  technician_id                                           Int?
+  schedule_number                                         String                 @unique @db.VarChar(20)
+  scheduled_date                                          DateTime               @db.Date
+  scheduled_time_from                                     DateTime?              @db.Time(6)
+  scheduled_time_to                                       DateTime?              @db.Time(6)
+  status                                                  String?                @default("PROGRAMADA") @db.VarChar(20)
+  visit_address                                           String                 @db.VarChar(255)
+  visit_reference                                         String?                @db.VarChar(255)
+  district                                                String?                @db.VarChar(100)
+  latitude                                                Decimal?               @db.Decimal(10, 8)
+  longitude                                               Decimal?               @db.Decimal(11, 8)
+  customer_confirmed                                      Boolean?               @default(false)
+  confirmation_datetime                                   DateTime?              @db.Timestamptz(6)
+  confirmation_method                                     String?                @db.VarChar(50)
+  notes                                                   String?
+  cancellation_reason                                     String?
+  reschedule_count                                        Int?                   @default(0)
+  user_id_registration                                    Int?
+  date_time_registration                                  DateTime?              @default(now()) @db.Timestamptz(6)
+  user_id_modification                                    Int?
+  date_time_modification                                  DateTime?              @db.Timestamptz(6)
+  customers                                               customers              @relation(fields: [customer_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  maintenance_requests                                    maintenance_requests?  @relation(fields: [request_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users_maintenance_schedules_technician_idTousers        users?                 @relation("maintenance_schedules_technician_idTousers", fields: [technician_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users_maintenance_schedules_user_id_modificationTousers users?                 @relation("maintenance_schedules_user_id_modificationTousers", fields: [user_id_modification], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users_maintenance_schedules_user_id_registrationTousers users?                 @relation("maintenance_schedules_user_id_registrationTousers", fields: [user_id_registration], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  maintenance_services                                    maintenance_services[]
+
+  @@index([customer_id], map: "idx_maintenance_schedules_customer")
+  @@index([scheduled_date], map: "idx_maintenance_schedules_date")
+  @@index([schedule_number], map: "idx_maintenance_schedules_number")
+  @@index([request_id], map: "idx_maintenance_schedules_request")
+  @@index([status], map: "idx_maintenance_schedules_status")
+  @@index([technician_id], map: "idx_maintenance_schedules_technician")
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model maintenance_services {
+  id                                                     Int                    @id @default(autoincrement())
+  schedule_id                                            Int?
+  customer_id                                            Int
+  technician_id                                          Int?
+  service_number                                         String                 @unique @db.VarChar(20)
+  service_type                                           String                 @db.VarChar(50)
+  work_description                                       String
+  findings                                               String?
+  actions_taken                                          String?
+  recommendations                                        String?
+  equipment_checked                                      Json?                  @default("[]")
+  parts_replaced                                         Json?                  @default("[]")
+  result                                                 String                 @db.VarChar(20)
+  follow_up_required                                     Boolean?               @default(false)
+  follow_up_notes                                        String?
+  next_maintenance_date                                  DateTime?              @db.Date
+  arrival_datetime                                       DateTime?              @db.Timestamptz(6)
+  departure_datetime                                     DateTime?              @db.Timestamptz(6)
+  completion_datetime                                    DateTime?              @db.Timestamptz(6)
+  duration_minutes                                       Int?
+  customer_signature                                     String?
+  photos                                                 Json?                  @default("[]")
+  labor_cost                                             Decimal?               @default(0) @db.Decimal(10, 2)
+  parts_cost                                             Decimal?               @default(0) @db.Decimal(10, 2)
+  total_cost                                             Decimal?               @default(0) @db.Decimal(10, 2)
+  is_warranty                                            Boolean?               @default(false)
+  status                                                 String?                @default("active") @db.VarChar(20)
+  user_id_registration                                   Int?
+  date_time_registration                                 DateTime?              @default(now()) @db.Timestamptz(6)
+  user_id_modification                                   Int?
+  date_time_modification                                 DateTime?              @db.Timestamptz(6)
+  customers                                              customers              @relation(fields: [customer_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  maintenance_schedules                                  maintenance_schedules? @relation(fields: [schedule_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users_maintenance_services_technician_idTousers        users?                 @relation("maintenance_services_technician_idTousers", fields: [technician_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users_maintenance_services_user_id_modificationTousers users?                 @relation("maintenance_services_user_id_modificationTousers", fields: [user_id_modification], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users_maintenance_services_user_id_registrationTousers users?                 @relation("maintenance_services_user_id_registrationTousers", fields: [user_id_registration], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([customer_id], map: "idx_maintenance_services_customer")
+  @@index([completion_datetime(sort: Desc)], map: "idx_maintenance_services_datetime")
+  @@index([service_number], map: "idx_maintenance_services_number")
+  @@index([result], map: "idx_maintenance_services_result")
+  @@index([schedule_id], map: "idx_maintenance_services_schedule")
+  @@index([status], map: "idx_maintenance_services_status")
+  @@index([technician_id], map: "idx_maintenance_services_technician")
+  @@index([service_type], map: "idx_maintenance_services_type")
+}
+
+model measurement_units {
+  id              Int        @id @default(autoincrement())
+  code            String     @unique @db.VarChar(20)
+  name            String     @db.VarChar(50)
+  abbreviation    String     @db.VarChar(10)
+  description     String?    @db.VarChar(255)
+  is_active       Boolean?   @default(true)
+  created_at      DateTime?  @default(now()) @db.Timestamp(6)
+  updated_at      DateTime?  @default(now()) @db.Timestamp(6)
+  allows_decimals Boolean?   @default(false)
+  products        products[]
+
+  @@index([code], map: "idx_measurement_units_code")
+  @@index([is_active], map: "idx_measurement_units_is_active")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model mobile_wallet_configs {
+  id                                                      Int                    @id @default(autoincrement())
+  payment_method_config_id                                Int                    @unique(map: "uq_mobile_wallet_payment_method")
+  phone_number                                            String                 @db.VarChar(15)
+  holder_name                                             String                 @db.VarChar(100)
+  qr_image_path                                           String?                @db.VarChar(500)
+  status                                                  String                 @default("active") @db.VarChar(20)
+  user_id_registration                                    Int?
+  date_time_registration                                  DateTime?              @default(now()) @db.Timestamptz(6)
+  user_id_modification                                    Int?
+  date_time_modification                                  DateTime?              @db.Timestamptz(6)
+  payment_method_configs                                  payment_method_configs @relation(fields: [payment_method_config_id], references: [id], onDelete: Cascade, map: "fk_mobile_wallet_configs_payment_method")
+  users_mobile_wallet_configs_user_id_modificationTousers users?                 @relation("mobile_wallet_configs_user_id_modificationTousers", fields: [user_id_modification], references: [id], map: "fk_mobile_wallet_configs_user_mod")
+  users_mobile_wallet_configs_user_id_registrationTousers users?                 @relation("mobile_wallet_configs_user_id_registrationTousers", fields: [user_id_registration], references: [id], map: "fk_mobile_wallet_configs_user_reg")
+
+  @@index([payment_method_config_id], map: "idx_mobile_wallet_configs_payment_method_id")
+  @@index([status], map: "idx_mobile_wallet_configs_status")
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model notifications {
+  id                     Int                    @id @default(autoincrement())
+  user_id                Int
+  title                  String                 @db.VarChar(100)
+  message                String                 @db.VarChar(500)
+  notification_type      enum_notification_type @default(SISTEMA)
+  is_read                Boolean?               @default(false)
+  reference_id           Int?
+  reference_type         String?                @db.VarChar(50)
+  status                 String?                @default("active") @db.VarChar(20)
+  user_id_registration   Int?
+  date_time_registration DateTime?              @default(now()) @db.Timestamptz(6)
+  user_id_modification   Int?
+  date_time_modification DateTime?              @db.Timestamptz(6)
+  users                  users                  @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_notifications_user")
+
+  @@index([date_time_registration(sort: Desc)], map: "idx_notifications_date")
+  @@index([is_read], map: "idx_notifications_is_read")
+  @@index([status], map: "idx_notifications_status")
+  @@index([notification_type], map: "idx_notifications_type")
+  @@index([user_id], map: "idx_notifications_user_id")
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model order_details {
+  id                                                            Int                  @id @default(autoincrement())
+  order_id                                                      Int
+  product_id                                                    Int
+  quantity                                                      Decimal              @db.Decimal(10, 2)
+  unit_price                                                    Decimal              @db.Decimal(10, 2)
+  subtotal                                                      Decimal              @db.Decimal(10, 2)
+  is_exchange                                                   Boolean?             @default(false)
+  empty_received                                                Int?                 @default(0)
+  notes                                                         String?              @db.VarChar(255)
+  status                                                        Int?                 @default(1)
+  user_id_register                                              Int?
+  date_time_register                                            DateTime?            @default(now()) @db.Timestamptz(6)
+  user_id_modification                                          Int?
+  date_time_modification                                        DateTime?            @db.Timestamptz(6)
+  exchange_notes                                                String?              @db.VarChar(500)
+  extra_returned                                                Int?                 @default(0)
+  warehouse_destination_id                                      Int?
+  unit_cost                                                     Decimal?             @default(0) @db.Decimal(10, 2)
+  profit                                                        Decimal?             @default(0) @db.Decimal(10, 2)
+  includes_container                                            Boolean?             @default(false)
+  container_price                                               Decimal?             @db.Decimal(10, 2)
+  container_subtotal                                            Decimal?             @default(0) @db.Decimal(10, 2)
+  warehouse_id                                                  Int?
+  cylinder_exchanges                                            cylinder_exchanges[]
+  orders                                                        orders               @relation(fields: [order_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_order_details_order")
+  products                                                      products             @relation(fields: [product_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_order_details_product")
+  warehouses_order_details_warehouse_destination_idTowarehouses warehouses?          @relation("order_details_warehouse_destination_idTowarehouses", fields: [warehouse_destination_id], references: [id], map: "fk_order_details_warehouse_destination")
+  warehouses_order_details_warehouse_idTowarehouses             warehouses?          @relation("order_details_warehouse_idTowarehouses", fields: [warehouse_id], references: [id], map: "fk_order_details_warehouse_source")
+
+  @@index([includes_container], map: "idx_order_details_includes_container")
+  @@index([order_id], map: "idx_order_details_order_id")
+  @@index([product_id], map: "idx_order_details_product_id")
+  @@index([product_id, profit], map: "idx_order_details_product_profit")
+  @@index([profit], map: "idx_order_details_profit")
+  @@index([status], map: "idx_order_details_status")
+  @@index([warehouse_destination_id], map: "idx_order_details_warehouse_destination")
+  @@index([warehouse_id], map: "idx_order_details_warehouse_id")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model order_payments {
+  id                                               Int       @id @default(autoincrement())
+  order_id                                         Int
+  payment_method                                   String    @db.VarChar(20)
+  amount                                           Decimal   @db.Decimal(10, 2)
+  voucher_path                                     String?   @db.VarChar(500)
+  fise_voucher_number                              String?   @db.VarChar(50)
+  fise_signature_path                              String?   @db.VarChar(500)
+  status                                           String    @default("active") @db.VarChar(20)
+  user_id_registration                             Int?
+  date_time_registration                           DateTime? @default(now()) @db.Timestamptz(6)
+  user_id_modification                             Int?
+  date_time_modification                           DateTime? @db.Timestamptz(6)
+  fise_dni                                         String?   @db.VarChar(15)
+  orders                                           orders    @relation(fields: [order_id], references: [id], map: "fk_order_payments_order")
+  users_order_payments_user_id_modificationTousers users?    @relation("order_payments_user_id_modificationTousers", fields: [user_id_modification], references: [id], map: "fk_order_payments_user_mod")
+  users_order_payments_user_id_registrationTousers users?    @relation("order_payments_user_id_registrationTousers", fields: [user_id_registration], references: [id], map: "fk_order_payments_user_reg")
+
+  @@index([order_id], map: "idx_order_payments_order_id")
+  @@index([payment_method], map: "idx_order_payments_payment_method")
+  @@index([date_time_registration], map: "idx_order_payments_registration")
+  @@index([status], map: "idx_order_payments_status")
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model orders {
+  id                                            Int                            @id @default(autoincrement())
+  order_number                                  String                         @unique @db.VarChar(20)
+  customer_id                                   Int
+  deliverer_id                                  Int?
+  order_status                                  enum_order_status?             @default(PENDIENTE)
+  delivery_address                              String                         @db.VarChar(255)
+  delivery_reference                            String?                        @db.VarChar(255)
+  latitude                                      Decimal?                       @db.Decimal(10, 8)
+  longitude                                     Decimal?                       @db.Decimal(11, 8)
+  subtotal                                      Decimal                        @db.Decimal(10, 2)
+  discount                                      Decimal?                       @default(0) @db.Decimal(10, 2)
+  ganagas_balance_used                          Decimal?                       @default(0) @db.Decimal(10, 2)
+  total                                         Decimal                        @db.Decimal(10, 2)
+  payment_method                                enum_payment_method
+  amount_paid                                   Decimal?                       @default(0) @db.Decimal(10, 2)
+  change_amount                                 Decimal?                       @default(0) @db.Decimal(10, 2)
+  is_credit                                     Boolean?                       @default(false)
+  order_datetime                                DateTime?                      @default(now()) @db.Timestamptz(6)
+  confirmation_datetime                         DateTime?                      @db.Timestamptz(6)
+  assignment_datetime                           DateTime?                      @db.Timestamptz(6)
+  in_transit_datetime                           DateTime?                      @db.Timestamptz(6)
+  delivery_datetime                             DateTime?                      @db.Timestamptz(6)
+  notes                                         String?                        @db.VarChar(500)
+  status                                        Int?                           @default(1)
+  user_id_register                              Int?
+  date_time_register                            DateTime?                      @default(now()) @db.Timestamptz(6)
+  user_id_modification                          Int?
+  date_time_modification                        DateTime?                      @db.Timestamptz(6)
+  arrived_at                                    DateTime?                      @db.Timestamptz(6)
+  voucher_path                                  String?                        @db.VarChar(500)
+  delivery_voucher_path                         String?                        @db.VarChar(500)
+  actual_payment_method                         String?                        @db.VarChar(50)
+  mixed_payment_details                         Json?
+  arrival_notified                              Boolean?                       @default(false)
+  payment_preregistered_by                      Int?
+  payment_preregistered_at                      DateTime?                      @db.Timestamptz(6)
+  payment_preregistered_details                 Json?
+  exchange_preregistered_by                     Int?
+  exchange_preregistered_at                     DateTime?                      @db.Timestamptz(6)
+  exchange_preregistered_details                Json?
+  preregistration_notes                         String?                        @db.VarChar(500)
+  cash_register_id                              Int?
+  customer_credit_transactions                  customer_credit_transactions[]
+  customer_loans                                customer_loans[]
+  cylinder_exchanges                            cylinder_exchanges[]
+  ganagas_movements                             ganagas_movements[]
+  inventory_movements                           inventory_movements[]
+  order_details                                 order_details[]
+  order_payments                                order_payments[]
+  customers                                     customers                      @relation(fields: [customer_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_orders_customer")
+  users_orders_deliverer_idTousers              users?                         @relation("orders_deliverer_idTousers", fields: [deliverer_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_orders_deliverer")
+  users_orders_exchange_preregistered_byTousers users?                         @relation("orders_exchange_preregistered_byTousers", fields: [exchange_preregistered_by], references: [id], map: "fk_orders_exchange_preregistered_by")
+  users_orders_payment_preregistered_byTousers  users?                         @relation("orders_payment_preregistered_byTousers", fields: [payment_preregistered_by], references: [id], map: "fk_orders_payment_preregistered_by")
+  cash_registers                                cash_registers?                @relation(fields: [cash_register_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([arrived_at], map: "idx_orders_arrived_at")
+  @@index([cash_register_id], map: "idx_orders_cash_register_id")
+  @@index([customer_id], map: "idx_orders_customer_id")
+  @@index([deliverer_id], map: "idx_orders_deliverer_id")
+  @@index([exchange_preregistered_by], map: "idx_orders_exchange_preregistered_by")
+  @@index([is_credit], map: "idx_orders_is_credit")
+  @@index([order_datetime], map: "idx_orders_order_datetime")
+  @@index([order_number], map: "idx_orders_order_number")
+  @@index([order_status], map: "idx_orders_order_status")
+  @@index([payment_method], map: "idx_orders_payment_method")
+  @@index([payment_preregistered_at], map: "idx_orders_payment_preregistered_at")
+  @@index([payment_preregistered_by], map: "idx_orders_payment_preregistered_by")
+  @@index([status], map: "idx_orders_status")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model osinergmin_documents {
+  id                                                     Int       @id @default(autoincrement())
+  title                                                  String    @db.VarChar(200)
+  description                                            String?
+  file_path                                              String    @db.VarChar(500)
+  original_filename                                      String    @db.VarChar(255)
+  mime_type                                              String    @db.VarChar(100)
+  file_size                                              Int
+  publication_date                                       DateTime  @default(now()) @db.Timestamptz(6)
+  expiration_date                                        DateTime? @db.Timestamptz(6)
+  is_published                                           Boolean   @default(true)
+  display_order                                          Int       @default(0)
+  status                                                 String    @default("active") @db.VarChar(20)
+  user_id_registration                                   Int
+  date_time_registration                                 DateTime  @default(now()) @db.Timestamptz(6)
+  user_id_modification                                   Int?
+  date_time_modification                                 DateTime? @db.Timestamptz(6)
+  users_osinergmin_documents_user_id_modificationTousers users?    @relation("osinergmin_documents_user_id_modificationTousers", fields: [user_id_modification], references: [id], map: "fk_osinergmin_user_modification")
+  users_osinergmin_documents_user_id_registrationTousers users     @relation("osinergmin_documents_user_id_registrationTousers", fields: [user_id_registration], references: [id], map: "fk_osinergmin_user_registration")
+
+  @@index([publication_date(sort: Desc)], map: "idx_osinergmin_publication_date")
+  @@index([title], map: "idx_osinergmin_title")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model payment_method_configs {
+  id                                                       Int                    @id @default(autoincrement())
+  method_type                                              String                 @unique @db.VarChar(30)
+  is_active                                                Boolean                @default(true)
+  display_order                                            Int                    @default(0)
+  status                                                   String                 @default("active") @db.VarChar(20)
+  user_id_registration                                     Int?
+  date_time_registration                                   DateTime?              @default(now()) @db.Timestamptz(6)
+  user_id_modification                                     Int?
+  date_time_modification                                   DateTime?              @db.Timestamptz(6)
+  bank_accounts                                            bank_accounts[]
+  mobile_wallet_configs                                    mobile_wallet_configs?
+  users_payment_method_configs_user_id_modificationTousers users?                 @relation("payment_method_configs_user_id_modificationTousers", fields: [user_id_modification], references: [id], map: "fk_payment_method_configs_user_mod")
+  users_payment_method_configs_user_id_registrationTousers users?                 @relation("payment_method_configs_user_id_registrationTousers", fields: [user_id_registration], references: [id], map: "fk_payment_method_configs_user_reg")
+
+  @@index([display_order], map: "idx_payment_method_configs_display_order")
+  @@index([is_active], map: "idx_payment_method_configs_is_active")
+  @@index([method_type], map: "idx_payment_method_configs_method_type")
+  @@index([status], map: "idx_payment_method_configs_status")
+}
+
+model permissions {
+  id                     Int                 @id @default(autoincrement())
+  module                 String              @db.VarChar(100)
+  name                   String              @db.VarChar(100)
+  code                   String              @unique @db.VarChar(100)
+  description            String?             @db.VarChar(255)
+  status                 String              @default("active") @db.VarChar(20)
+  user_id_registration   Int?
+  date_time_registration DateTime?           @default(now()) @db.Timestamptz(6)
+  user_id_modification   Int?
+  date_time_modification DateTime?           @db.Timestamptz(6)
+  roles_permissions      roles_permissions[]
+
+  @@index([code], map: "idx_permissions_code")
+  @@index([module], map: "idx_permissions_module")
+  @@index([status], map: "idx_permissions_status")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+model product_warehouse_stock {
+  id              Int        @id @default(autoincrement())
+  product_id      Int
+  warehouse_id    Int
+  available_stock Decimal    @default(0) @db.Decimal(10, 2)
+  minimum_stock   Decimal    @default(5) @db.Decimal(10, 2)
+  status          String     @default("active") @db.VarChar(20)
+  created_at      DateTime?  @default(now()) @db.Timestamptz(6)
+  updated_at      DateTime?  @default(now()) @db.Timestamptz(6)
+  products        products   @relation(fields: [product_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_pws_product")
+  warehouses      warehouses @relation(fields: [warehouse_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_pws_warehouse")
+
+  @@unique([product_id, warehouse_id], map: "uq_product_warehouse")
+  @@index([available_stock], map: "idx_pws_available_stock")
+  @@index([product_id], map: "idx_pws_product_id")
+  @@index([warehouse_id], map: "idx_pws_warehouse_id")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model products {
+  id                      Int                       @id @default(autoincrement())
+  code                    String                    @unique @db.VarChar(20)
+  name                    String                    @db.VarChar(100)
+  description             String?                   @db.VarChar(255)
+  product_type            String                    @db.VarChar(20)
+  balloon_type            String?                   @db.VarChar(20)
+  brand_id                Int
+  warehouse_id            Int?
+  capacity                Decimal?                  @db.Decimal(10, 2)
+  sale_price              Decimal                   @db.Decimal(10, 2)
+  cost                    Decimal?                  @default(0) @db.Decimal(10, 2)
+  available_stock         Decimal                   @default(0) @db.Decimal(10, 2)
+  minimum_stock           Decimal?                  @default(5) @db.Decimal(10, 2)
+  is_exchangeable         Boolean?                  @default(false)
+  status                  String                    @default("active") @db.VarChar(20)
+  user_id_registration    Int?
+  date_time_registration  DateTime?                 @default(now()) @db.Timestamptz(6)
+  user_id_modification    Int?
+  date_time_modification  DateTime?                 @db.Timestamptz(6)
+  puntos_cliente          Decimal?                  @default(0) @db.Decimal(10, 2)
+  image_path              String?                   @db.VarChar(500)
+  unit_id                 Int?
+  container_price         Decimal?                  @db.Decimal(10, 2)
+  customer_loans          customer_loans[]
+  cylinder_exchanges      cylinder_exchanges[]
+  inventory_movements     inventory_movements[]
+  order_details           order_details[]
+  product_warehouse_stock product_warehouse_stock[]
+  brands                  brands                    @relation(fields: [brand_id], references: [id], map: "fk_products_brand")
+  measurement_units       measurement_units?        @relation(fields: [unit_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_products_measurement_unit")
+  warehouses              warehouses?               @relation(fields: [warehouse_id], references: [id], map: "fk_products_warehouse")
+  special_prices          special_prices[]
+  supplier_loans          supplier_loans[]
+
+  @@index([balloon_type], map: "idx_products_balloon_type")
+  @@index([brand_id], map: "idx_products_brand_id")
+  @@index([code], map: "idx_products_code")
+  @@index([product_type], map: "idx_products_product_type")
+  @@index([puntos_cliente], map: "idx_products_puntos_cliente")
+  @@index([status], map: "idx_products_status")
+  @@index([unit_id], map: "idx_products_unit_id")
+  @@index([warehouse_id], map: "idx_products_warehouse_id")
+}
+
+model roles {
+  id                     Int                 @id @default(autoincrement())
+  name                   String              @db.VarChar(100)
+  code                   String              @unique @db.VarChar(50)
+  description            String?             @db.VarChar(255)
+  status                 String              @default("active") @db.VarChar(20)
+  user_id_registration   Int?
+  date_time_registration DateTime?           @default(now()) @db.Timestamptz(6)
+  user_id_modification   Int?
+  date_time_modification DateTime?           @db.Timestamptz(6)
+  roles_permissions      roles_permissions[]
+  users                  users[]
+
+  @@index([code], map: "idx_roles_code")
+  @@index([status], map: "idx_roles_status")
+}
+
+model roles_permissions {
+  id                     Int         @id @default(autoincrement())
+  role_id                Int
+  permission_id          Int
+  can_create             Boolean     @default(false)
+  can_read               Boolean     @default(false)
+  can_update             Boolean     @default(false)
+  can_delete             Boolean     @default(false)
+  status                 String      @default("active") @db.VarChar(20)
+  user_id_registration   Int?
+  date_time_registration DateTime?   @default(now()) @db.Timestamptz(6)
+  user_id_modification   Int?
+  date_time_modification DateTime?   @db.Timestamptz(6)
+  permissions            permissions @relation(fields: [permission_id], references: [id], onDelete: Cascade, map: "fk_roles_permissions_permission")
+  roles                  roles       @relation(fields: [role_id], references: [id], onDelete: Cascade, map: "fk_roles_permissions_role")
+
+  @@unique([role_id, permission_id], map: "uq_role_permission")
+  @@index([permission_id], map: "idx_roles_permissions_permission_id")
+  @@index([role_id], map: "idx_roles_permissions_role_id")
+  @@index([status], map: "idx_roles_permissions_status")
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model special_prices {
+  id                     Int       @id @default(autoincrement())
+  customer_id            Int
+  product_id             Int
+  price                  Decimal   @db.Decimal(10, 2)
+  status                 String    @default("active") @db.VarChar(20)
+  user_id_registration   Int?
+  date_time_registration DateTime? @default(now()) @db.Timestamptz(6)
+  user_id_modification   Int?
+  date_time_modification DateTime? @db.Timestamptz(6)
+  special_points         Decimal?  @db.Decimal(10, 2)
+  customers              customers @relation(fields: [customer_id], references: [id], onDelete: Cascade, map: "fk_special_prices_customer")
+  products               products  @relation(fields: [product_id], references: [id], onDelete: Cascade, map: "fk_special_prices_product")
+
+  @@unique([customer_id, product_id], map: "uq_special_prices_customer_product")
+  @@index([customer_id], map: "idx_special_prices_customer_id")
+  @@index([product_id], map: "idx_special_prices_product_id")
+  @@index([status], map: "idx_special_prices_status")
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model startup_bonus_scales {
+  id                     Int       @id @default(autoincrement())
+  brand_id               Int?
+  min_price              Decimal   @db.Decimal(10, 2)
+  max_price              Decimal   @db.Decimal(10, 2)
+  bonus_amount           Decimal   @db.Decimal(10, 2)
+  status                 String    @default("active") @db.VarChar(20)
+  user_id_registration   Int?
+  date_time_registration DateTime? @default(now()) @db.Timestamptz(6)
+  user_id_modification   Int?
+  date_time_modification DateTime? @db.Timestamptz(6)
+  brands                 brands?   @relation(fields: [brand_id], references: [id], map: "fk_startup_bonus_scales_brand")
+
+  @@index([brand_id], map: "idx_startup_bonus_scales_brand_id")
+  @@index([min_price, max_price], map: "idx_startup_bonus_scales_price_range")
+  @@index([status], map: "idx_startup_bonus_scales_status")
+}
+
+model supplier_loan_returns {
+  id                     Int            @id @default(autoincrement())
+  supplier_loan_id       Int
+  supplier_id            Int
+  quantity_returned      Int
+  returned_by            Int
+  notes                  String?
+  status                 String?        @default("active") @db.VarChar(20)
+  user_id_registration   Int?
+  date_time_registration DateTime?      @default(now()) @db.Timestamptz(6)
+  user_id_modification   Int?
+  date_time_modification DateTime?      @db.Timestamptz(6)
+  supplier_loans         supplier_loans @relation(fields: [supplier_loan_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_supplier_loan_returns_loan")
+  suppliers              suppliers      @relation(fields: [supplier_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_supplier_loan_returns_supplier")
+
+  @@index([supplier_loan_id], map: "idx_supplier_loan_returns_loan_id")
+  @@index([date_time_registration], map: "idx_supplier_loan_returns_registration")
+  @@index([status], map: "idx_supplier_loan_returns_status")
+  @@index([supplier_id], map: "idx_supplier_loan_returns_supplier_id")
+}
+
+model supplier_loans {
+  id                     Int                     @id @default(autoincrement())
+  product_id             Int?
+  supplier_id            Int
+  quantity               Int?                    @default(0)
+  quantity_returned      Int?                    @default(0)
+  debt_type              enum_tipo_deuda
+  loan_date              DateTime?               @default(now()) @db.Timestamptz(6)
+  return_date            DateTime?               @db.Timestamptz(6)
+  notes                  String?                 @db.VarChar(255)
+  status                 Int?                    @default(1)
+  user_id_register       Int?
+  date_time_register     DateTime?               @default(now()) @db.Timestamptz(6)
+  user_id_modification   Int?
+  date_time_modification DateTime?               @db.Timestamptz(6)
+  container_type         String                  @db.VarChar(20)
+  supplier_loan_returns  supplier_loan_returns[]
+  products               products?               @relation(fields: [product_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_supplier_loans_product")
+  suppliers              suppliers               @relation(fields: [supplier_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_supplier_loans_supplier")
+
+  @@index([container_type], map: "idx_sl_container_type")
+  @@index([debt_type], map: "idx_supplier_loans_debt_type")
+  @@index([loan_date], map: "idx_supplier_loans_loan_date")
+  @@index([product_id], map: "idx_supplier_loans_product_id")
+  @@index([status], map: "idx_supplier_loans_status")
+  @@index([supplier_id], map: "idx_supplier_loans_supplier_id")
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model suppliers {
+  id                     Int                     @id @default(autoincrement())
+  ruc                    String?                 @unique @db.VarChar(11)
+  business_name          String                  @db.VarChar(200)
+  trade_name             String?                 @db.VarChar(100)
+  address                String?                 @db.VarChar(255)
+  phone                  String?                 @db.VarChar(15)
+  email                  String?                 @db.VarChar(100)
+  contact_person         String?                 @db.VarChar(100)
+  status                 String                  @default("active") @db.VarChar(20)
+  user_id_registration   Int?
+  date_time_registration DateTime?               @default(now()) @db.Timestamptz(6)
+  user_id_modification   Int?
+  date_time_modification DateTime?               @db.Timestamptz(6)
+  inventory_movements    inventory_movements[]
+  supplier_loan_returns  supplier_loan_returns[]
+  supplier_loans         supplier_loans[]
+
+  @@index([business_name], map: "idx_suppliers_business_name")
+  @@index([ruc], map: "idx_suppliers_ruc")
+  @@index([status], map: "idx_suppliers_status")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model users {
+  id                                                                                      Int                             @id @default(autoincrement())
+  full_name                                                                               String                          @db.VarChar(100)
+  email                                                                                   String                          @unique @db.VarChar(100)
+  phone                                                                                   String?                         @db.VarChar(15)
+  password                                                                                String                          @db.VarChar(255)
+  role_id                                                                                 Int
+  birth_date                                                                              DateTime?                       @db.Date
+  last_login                                                                              DateTime?                       @db.Timestamptz(6)
+  failed_login_attempts                                                                   Int?                            @default(0)
+  locked_until                                                                            DateTime?                       @db.Timestamptz(6)
+  password_reset_token                                                                    String?                         @db.VarChar(255)
+  password_reset_expires                                                                  DateTime?                       @db.Timestamptz(6)
+  status                                                                                  String                          @default("active") @db.VarChar(20)
+  user_id_registration                                                                    Int?
+  date_time_registration                                                                  DateTime?                       @default(now()) @db.Timestamptz(6)
+  user_id_modification                                                                    Int?
+  date_time_modification                                                                  DateTime?                       @db.Timestamptz(6)
+  area                                                                                    String?                         @db.VarChar(100)
+  expected_checkout_time                                                                  DateTime?                       @db.Time(6)
+  attendances_attendances_closed_byTousers                                                attendances[]                   @relation("attendances_closed_byTousers")
+  attendances_attendances_user_idTousers                                                  attendances[]                   @relation("attendances_user_idTousers")
+  bank_accounts_bank_accounts_user_id_modificationTousers                                 bank_accounts[]                 @relation("bank_accounts_user_id_modificationTousers")
+  bank_accounts_bank_accounts_user_id_registrationTousers                                 bank_accounts[]                 @relation("bank_accounts_user_id_registrationTousers")
+  cash_register_balances_cash_register_balances_user_id_modificationTousers               cash_register_balances[]        @relation("cash_register_balances_user_id_modificationTousers")
+  cash_register_balances_cash_register_balances_user_id_registrationTousers               cash_register_balances[]        @relation("cash_register_balances_user_id_registrationTousers")
+  cash_register_expenses_cash_register_expenses_user_id_modificationTousers               cash_register_expenses[]        @relation("cash_register_expenses_user_id_modificationTousers")
+  cash_register_expenses_cash_register_expenses_user_id_registrationTousers               cash_register_expenses[]        @relation("cash_register_expenses_user_id_registrationTousers")
+  cash_register_observations                                                              cash_register_observations[]
+  cash_registers_cash_registers_approved_byTousers                                        cash_registers[]                @relation("cash_registers_approved_byTousers")
+  cash_registers_cash_registers_user_idTousers                                            cash_registers[]                @relation("cash_registers_user_idTousers")
+  cash_registers_cash_registers_user_id_modificationTousers                               cash_registers[]                @relation("cash_registers_user_id_modificationTousers")
+  cash_registers_cash_registers_user_id_registrationTousers                               cash_registers[]                @relation("cash_registers_user_id_registrationTousers")
+  credit_collection_assignments_credit_collection_assignments_assigned_toTousers          credit_collection_assignments[] @relation("credit_collection_assignments_assigned_toTousers")
+  credit_collection_assignments_credit_collection_assignments_user_id_registrationTousers credit_collection_assignments[] @relation("credit_collection_assignments_user_id_registrationTousers")
+  customer_credit_transactions_customer_credit_transactions_collected_byTousers           customer_credit_transactions[]  @relation("customer_credit_transactions_collected_byTousers")
+  customer_credit_transactions_customer_credit_transactions_user_id_modificationTousers   customer_credit_transactions[]  @relation("customer_credit_transactions_user_id_modificationTousers")
+  customer_credit_transactions_customer_credit_transactions_user_id_registrationTousers   customer_credit_transactions[]  @relation("customer_credit_transactions_user_id_registrationTousers")
+  customers                                                                               customers?
+  cylinder_exchanges                                                                      cylinder_exchanges[]
+  expense_categories_expense_categories_user_id_modificationTousers                       expense_categories[]            @relation("expense_categories_user_id_modificationTousers")
+  expense_categories_expense_categories_user_id_registrationTousers                       expense_categories[]            @relation("expense_categories_user_id_registrationTousers")
+  maintenance_requests_maintenance_requests_user_id_modificationTousers                   maintenance_requests[]          @relation("maintenance_requests_user_id_modificationTousers")
+  maintenance_requests_maintenance_requests_user_id_registrationTousers                   maintenance_requests[]          @relation("maintenance_requests_user_id_registrationTousers")
+  maintenance_schedules_maintenance_schedules_technician_idTousers                        maintenance_schedules[]         @relation("maintenance_schedules_technician_idTousers")
+  maintenance_schedules_maintenance_schedules_user_id_modificationTousers                 maintenance_schedules[]         @relation("maintenance_schedules_user_id_modificationTousers")
+  maintenance_schedules_maintenance_schedules_user_id_registrationTousers                 maintenance_schedules[]         @relation("maintenance_schedules_user_id_registrationTousers")
+  maintenance_services_maintenance_services_technician_idTousers                          maintenance_services[]          @relation("maintenance_services_technician_idTousers")
+  maintenance_services_maintenance_services_user_id_modificationTousers                   maintenance_services[]          @relation("maintenance_services_user_id_modificationTousers")
+  maintenance_services_maintenance_services_user_id_registrationTousers                   maintenance_services[]          @relation("maintenance_services_user_id_registrationTousers")
+  mobile_wallet_configs_mobile_wallet_configs_user_id_modificationTousers                 mobile_wallet_configs[]         @relation("mobile_wallet_configs_user_id_modificationTousers")
+  mobile_wallet_configs_mobile_wallet_configs_user_id_registrationTousers                 mobile_wallet_configs[]         @relation("mobile_wallet_configs_user_id_registrationTousers")
+  notifications                                                                           notifications[]
+  order_payments_order_payments_user_id_modificationTousers                               order_payments[]                @relation("order_payments_user_id_modificationTousers")
+  order_payments_order_payments_user_id_registrationTousers                               order_payments[]                @relation("order_payments_user_id_registrationTousers")
+  orders_orders_deliverer_idTousers                                                       orders[]                        @relation("orders_deliverer_idTousers")
+  orders_orders_exchange_preregistered_byTousers                                          orders[]                        @relation("orders_exchange_preregistered_byTousers")
+  orders_orders_payment_preregistered_byTousers                                           orders[]                        @relation("orders_payment_preregistered_byTousers")
+  osinergmin_documents_osinergmin_documents_user_id_modificationTousers                   osinergmin_documents[]          @relation("osinergmin_documents_user_id_modificationTousers")
+  osinergmin_documents_osinergmin_documents_user_id_registrationTousers                   osinergmin_documents[]          @relation("osinergmin_documents_user_id_registrationTousers")
+  payment_method_configs_payment_method_configs_user_id_modificationTousers               payment_method_configs[]        @relation("payment_method_configs_user_id_modificationTousers")
+  payment_method_configs_payment_method_configs_user_id_registrationTousers               payment_method_configs[]        @relation("payment_method_configs_user_id_registrationTousers")
+  roles                                                                                   roles                           @relation(fields: [role_id], references: [id], map: "fk_users_role")
+
+  @@index([area], map: "idx_users_area")
+  @@index([email], map: "idx_users_email")
+  @@index([phone], map: "idx_users_phone")
+  @@index([role_id], map: "idx_users_role_id")
+  @@index([status], map: "idx_users_status")
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model warehouses {
+  id                                                                           Int                       @id @default(autoincrement())
+  name                                                                         String                    @db.VarChar(100)
+  address                                                                      String?                   @db.VarChar(255)
+  is_main                                                                      Boolean?                  @default(false)
+  status                                                                       String                    @default("active") @db.VarChar(20)
+  user_id_registration                                                         Int?
+  date_time_registration                                                       DateTime?                 @default(now()) @db.Timestamptz(6)
+  user_id_modification                                                         Int?
+  date_time_modification                                                       DateTime?                 @db.Timestamptz(6)
+  customer_loan_returns                                                        customer_loan_returns[]
+  customer_loans                                                               customer_loans[]
+  cylinder_exchanges                                                           cylinder_exchanges[]
+  empty_container_stock                                                        empty_container_stock[]
+  inventory_movements_inventory_movements_destination_warehouse_idTowarehouses inventory_movements[]     @relation("inventory_movements_destination_warehouse_idTowarehouses")
+  inventory_movements_inventory_movements_warehouse_idTowarehouses             inventory_movements[]     @relation("inventory_movements_warehouse_idTowarehouses")
+  order_details_order_details_warehouse_destination_idTowarehouses             order_details[]           @relation("order_details_warehouse_destination_idTowarehouses")
+  order_details_order_details_warehouse_idTowarehouses                         order_details[]           @relation("order_details_warehouse_idTowarehouses")
+  product_warehouse_stock                                                      product_warehouse_stock[]
+  products                                                                     products[]
+
+  @@index([is_main], map: "idx_warehouses_is_main")
+  @@index([name], map: "idx_warehouses_name")
+  @@index([status], map: "idx_warehouses_status")
+}
+
+enum enum_bonus_type {
+  BONO_ARRANQUE
+  BONO_REFERIDO
+  BONO_10_REFERIDOS
+  BONO_MANTENIMIENTO
+  BONO_LEALTAD
+  USO_SALDO
+  AJUSTE_MANUAL
+}
+
+enum enum_credit_origin {
+  VENTA_CREDITO
+  PAGO_PARCIAL
+  PAGO_TOTAL
+  AJUSTE_MANUAL
+  PAGO_MIXTO
+}
+
+enum enum_credit_transaction_type {
+  CARGO
+  ABONO
+}
+
+enum enum_exchange_type {
+  INTERCAMBIO_NORMAL
+  PRESTAMO_BALON
+  DEVOLUCION_EXTRA
+  SIN_INTERCAMBIO
+  VENTA_CON_ENVASE
+}
+
+enum enum_notification_type {
+  PEDIDO
+  GANAGAS
+  ALERTA
+  SISTEMA
+  MANTENIMIENTO
+  CUMPLEANOS
+  REFERIDO
+}
+
+enum enum_order_status {
+  PENDIENTE
+  CONFIRMADO
+  ASIGNADO
+  EN_CAMINO
+  ENTREGADO
+  CANCELADO
+  DELETED
+}
+
+enum enum_payment_method {
+  EFECTIVO
+  YAPE
+  PLIN
+  TRANSFERENCIA
+  CREDITO
+  VALE_FISE
+  MIXTO
+  FISE
+  PENDIENTE
+}
+
+enum enum_tipo_deuda {
+  NOS_DEBEN
+  DEBEMOS
+}
+
+enum enum_tipo_movimiento {
+  ENTRADA
+  SALIDA
+  AJUSTE
+  TRANSFERENCIA
+}

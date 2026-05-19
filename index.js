@@ -1,0 +1,292 @@
+const express = require('express');
+const cors = require('cors');
+const http = require('http');
+require('dotenv').config();
+
+const pool = require('./config/db');
+const socketService = require('./services/socketService');
+const birthdayScheduler = require('./services/birthdayScheduler');
+const firebaseAdmin = require('./services/firebaseAdmin');
+
+// Inicializar Firebase Admin SDK (silencioso si faltan credenciales)
+firebaseAdmin.initialize();
+
+// Importar rutas
+const authRoutes = require('./routes/authRoutes');
+const usersRoutes = require('./routes/usersRoutes');
+const rolesRoutes = require('./routes/rolesRoutes');
+const permissionsRoutes = require('./routes/permissionsRoutes');
+const rolesPermissionsRoutes = require('./routes/rolesPermissionsRoutes');
+const brandRoutes = require('./routes/brandRoutes');
+const warehouseRoutes = require('./routes/warehouseRoutes');
+const supplierRoutes = require('./routes/supplierRoutes');
+const configurationRoutes = require('./routes/configurationRoutes');
+const productRoutes = require('./routes/productRoutes');
+const collaboratorRoutes = require('./routes/collaboratorRoutes');
+const attendanceRoutes = require('./routes/attendanceRoutes');
+const customerRoutes = require('./routes/customerRoutes');
+const specialPriceRoutes = require('./routes/specialPriceRoutes');
+const bonusScaleRoutes = require('./routes/bonusScaleRoutes');
+const inventoryRoutes = require('./routes/inventoryRoutes');
+const customerLoanRoutes = require('./routes/customerLoanRoutes');
+const supplierLoanRoutes = require('./routes/supplierLoanRoutes');
+const orderRoutes = require('./routes/orderRoutes');
+const ganagasRoutes = require('./routes/ganagasRoutes');
+const notificationRoutes = require('./routes/notificationRoutes');
+const portalRoutes = require('./routes/portalRoutes');
+const dashboardRoutes = require('./routes/dashboardRoutes');
+const dashboardGerenteRoutes = require('./routes/dashboardGerenteRoutes');
+const salesHistoryRoutes = require('./routes/salesHistoryRoutes');
+const maintenanceRoutes = require('./routes/maintenanceRoutes');
+const repartidorRoutes = require('./routes/repartidorRoutes');
+const osinergminRoutes = require('./routes/osinergminRoutes');
+const paymentMethodConfigRoutes = require('./routes/paymentMethodConfigRoutes');
+const orderPaymentRoutes = require('./routes/orderPaymentRoutes');
+const cashRegisterRoutes = require('./routes/cashRegisterRoutes');
+const expenseCategoryRoutes = require('./routes/expenseCategoryRoutes');
+const measurementUnitRoutes = require('./routes/measurementUnitRoutes');
+const productWarehouseStockRoutes = require('./routes/productWarehouseStockRoutes');
+const customerCreditRoutes = require('./routes/customerCreditRoutes');
+const profitReportRoutes = require('./routes/profitReportRoutes');
+
+const app = express();
+const server = http.createServer(app);
+const PORT = process.env.PORT || 4024;
+
+// ========================================
+// DETECCION DE ENTORNO
+// ========================================
+const isProduction = process.env.NODE_ENV === 'production';
+
+// Middleware - CORS configurado dinamicamente segun entorno
+const getAllowedOrigins = () => {
+  if (process.env.ALLOWED_ORIGINS) {
+    return process.env.ALLOWED_ORIGINS.split(',').map(origin => origin.trim());
+  }
+  // Fallback para desarrollo LOCAL
+  return [
+    'http://localhost:5173',
+    'http://localhost:3000',
+    'http://localhost:3024'
+  ];
+};
+
+const corsOptions = {
+  origin: getAllowedOrigins(),
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization']
+};
+app.use(cors(corsOptions));
+
+// Inicializar Socket.IO
+socketService.initialize(server, corsOptions);
+app.use(express.json());
+
+// Servir archivos desde Wasabi S3 (reemplaza express.static)
+const s3Service = require('./services/s3Service');
+app.get('/uploads/{*key}', async (req, res) => {
+  try {
+    // Express 5: {*key} retorna array de segmentos → unir con /
+    const key = Array.isArray(req.params.key)
+      ? req.params.key.join('/')
+      : req.params.key;
+    if (!key) return res.status(400).json({ error: 'Ruta de archivo no especificada' });
+
+    const s3Response = await s3Service.getFile(key);
+    if (s3Response.ContentType) {
+      res.setHeader('Content-Type', s3Response.ContentType);
+    }
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    s3Response.Body.pipe(res);
+  } catch (error) {
+    if (error.name === 'NoSuchKey' || error.$metadata?.httpStatusCode === 404) {
+      return res.status(404).json({ error: 'Archivo no encontrado' });
+    }
+    console.error('Error sirviendo archivo desde S3:', error.message);
+    res.status(500).json({ error: 'Error al obtener el archivo' });
+  }
+});
+
+// ========================================
+// RUTAS DE LA API
+// ========================================
+
+// Auth (login, verify)
+app.use('/api/auth', authRoutes);
+
+// Users (CRUD usuarios)
+app.use('/api/users', usersRoutes);
+
+// Roles (CRUD roles)
+app.use('/api/roles', rolesRoutes);
+
+// Permissions (CRUD permisos)
+app.use('/api/permissions', permissionsRoutes);
+
+// Roles-Permissions (asignación de permisos a roles)
+app.use('/api/roles-permissions', rolesPermissionsRoutes);
+
+// Brands (CRUD marcas)
+app.use('/api/brands', brandRoutes);
+
+// Warehouses (CRUD almacenes)
+app.use('/api/warehouses', warehouseRoutes);
+
+// Suppliers (CRUD proveedores)
+app.use('/api/suppliers', supplierRoutes);
+
+// Configurations (CRUD configuraciones)
+app.use('/api/configurations', configurationRoutes);
+
+// Measurement Units (CRUD unidades de medida)
+app.use('/api/measurement-units', measurementUnitRoutes);
+
+// Products (CRUD productos)
+app.use('/api/products', productRoutes);
+
+// Collaborators (CRUD colaboradores)
+app.use('/api/collaborators', collaboratorRoutes);
+
+// Attendances (Control de asistencias)
+app.use('/api/attendances', attendanceRoutes);
+
+// Customers (CRUD clientes con sistema de referidos)
+app.use('/api/customers', customerRoutes);
+
+// Special Prices (Precios especiales por cliente)
+app.use('/api/special-prices', specialPriceRoutes);
+
+// Bonus Scales (Escalas de bonos de arranque)
+app.use('/api/bonus-scales', bonusScaleRoutes);
+
+// Inventory (Movimientos de inventario)
+app.use('/api/inventory', inventoryRoutes);
+
+// Customer Loans (Préstamos de envases a clientes)
+app.use('/api/customer-loans', customerLoanRoutes);
+
+// Supplier Loans (Préstamos de envases con proveedores)
+app.use('/api/supplier-loans', supplierLoanRoutes);
+
+// Orders (Pedidos)
+app.use('/api/orders', orderRoutes);
+
+// GANAGAS (Sistema de compensacion y bonos)
+app.use('/api/ganagas', ganagasRoutes);
+
+// Notifications (Sistema de notificaciones)
+app.use('/api/notifications', notificationRoutes);
+
+// Portal (Portal de clientes)
+app.use('/api/portal', portalRoutes);
+
+// Dashboard (Dashboard BASE)
+app.use('/api/dashboard', dashboardRoutes);
+
+// Dashboard Gerente (Dashboard Ejecutivo)
+app.use('/api/dashboard-gerente', dashboardGerenteRoutes);
+
+// Sales History (Historial de ventas)
+app.use('/api/sales', salesHistoryRoutes);
+
+// Maintenance (Sistema de mantenimiento)
+app.use('/api/maintenance', maintenanceRoutes);
+
+// Repartidor (Modulo del repartidor)
+app.use('/api/repartidor', repartidorRoutes);
+
+// OSINERGMIN (Documentos OSINERGMIN)
+app.use('/api/osinergmin', osinergminRoutes);
+
+// Payment Method Config (Configuración de métodos de pago)
+app.use('/api/payment-methods', paymentMethodConfigRoutes);
+
+// Order Payments (Pagos de pedidos)
+app.use('/api/order-payments', orderPaymentRoutes);
+
+// Cash Registers (Cajas de motorizados)
+app.use('/api/cash-registers', cashRegisterRoutes);
+
+// Expense Categories (Categorías de gastos)
+app.use('/api/expense-categories', expenseCategoryRoutes);
+
+// Product Warehouse Stock (Stock de productos por almacén)
+app.use('/api/product-warehouse-stock', productWarehouseStockRoutes);
+
+// Customer Credits (Sistema de créditos de clientes)
+app.use('/api/customer-credits', customerCreditRoutes);
+
+// Profit Reports (Reportes de utilidad - Solo GERENTE)
+app.use('/api/profit-reports', profitReportRoutes);
+
+// ========================================
+// RUTA DE PRUEBA
+// ========================================
+app.get('/api/ping', async (req, res) => {
+  try {
+    const result = await pool.query('SELECT NOW()');
+    res.json({ status: 'ok', time: result.rows[0] });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'DB error' });
+  }
+});
+
+// ========================================
+// MANEJO DE ERRORES 404
+// ========================================
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    error: 'Ruta no encontrada'
+  });
+});
+
+// ========================================
+// INICIAR SERVIDOR
+// ========================================
+// Migración automática: asegurar allows_decimals en measurement_units
+const ensureMeasurementUnitsDecimals = async () => {
+  try {
+    await pool.query(`
+      UPDATE measurement_units SET allows_decimals = true
+      WHERE code IN ('METRO', 'KILOGRAMO', 'LITRO') AND (allows_decimals IS NULL OR allows_decimals = false)
+    `);
+    await pool.query(`
+      UPDATE measurement_units SET allows_decimals = false
+      WHERE code NOT IN ('METRO', 'KILOGRAMO', 'LITRO') AND allows_decimals IS NULL
+    `);
+  } catch (err) {
+    console.error('Error en migración measurement_units:', err.message);
+  }
+};
+ensureMeasurementUnitsDecimals();
+
+server.listen(PORT, () => {
+  const { dbInfo, isLocalDb, isDockerNetwork } = pool;
+  const env = isProduction
+    ? (isDockerNetwork ? 'PRODUCCION (Docker/OVH)' : 'PRODUCCION (Railway)')
+    : 'DESARROLLO LOCAL';
+  const dbLabel = isLocalDb ? 'LOCAL' : (isDockerNetwork ? 'DOCKER' : 'REMOTA');
+
+  console.log('');
+  console.log('============================================================');
+  console.log('  ALO GANAGAS - Backend API');
+  console.log('============================================================');
+  console.log(`  Entorno:    ${env}`);
+  console.log(`  Servidor:   http://localhost:${PORT}`);
+  console.log(`  Base datos: ${dbLabel} -> ${dbInfo.host}:${dbInfo.port}/${dbInfo.name}`);
+  console.log(`  Socket.IO:  habilitado`);
+  console.log(`  CORS:       ${getAllowedOrigins().join(', ')}`);
+  console.log('============================================================');
+
+  if (!isProduction && isLocalDb) {
+    console.log('  >>> Trabajando en LOCAL - Railway NO se ve afectado <<<');
+  }
+
+  console.log('');
+
+  // Iniciar scheduler de bonos de cumpleanos
+  birthdayScheduler.start();
+});

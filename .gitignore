@@ -1,0 +1,50 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Uploads - ignorar contenido pero mantener estructura
+uploads/**/*
+!uploads/**/.gitkeep
+!uploads/.gitkeep
+
+# Temp - ignorar contenido pero mantener estructura
+temp/**/*
+!temp/**/.gitkeep
+!temp/.gitkeep
+
+# Environment - NUNCA subir credenciales al repositorio
+# Los .env contienen datos LOCAL. Railway usa su propio dashboard.
+.env
+.env.local
+.env.*.local
+.env.backup
+.env.test
+.env.production
+
+# Credenciales Firebase Admin SDK (push notifications)
+firebase-admin.json
+*-firebase-adminsdk-*.json
+
+
+__tests__/
