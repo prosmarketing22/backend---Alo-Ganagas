@@ -239,6 +239,51 @@ const create = async (data, userId = null) => {
 };
 
 /**
+ * Notificar al cliente que se le asigno un repartidor a su pedido.
+ * Crea la notificacion en BD (lo que dispara push FCM via notificationModel.create)
+ * y emite por WebSocket para apps en foreground.
+ * @param {Object} order - Datos del pedido (debe incluir id, order_number, customer_id, deliverer_id)
+ */
+const notifyOrderAssigned = async (order) => {
+  try {
+    if (!order?.customer_id || !order?.deliverer_id) {
+      console.error('[notifyOrderAssigned] customer_id o deliverer_id faltante');
+      return null;
+    }
+
+    // Obtener user_id del cliente y nombre del repartidor en una sola consulta
+    const infoQuery = `
+      SELECT
+        c.user_id AS customer_user_id,
+        ud.full_name AS deliverer_name
+      FROM customers c
+      JOIN users ud ON ud.id = $2
+      WHERE c.id = $1
+    `;
+    const infoResult = await pool.query(infoQuery, [order.customer_id, order.deliverer_id]);
+
+    if (!infoResult.rows[0] || !infoResult.rows[0].customer_user_id) {
+      console.error('[notifyOrderAssigned] No se encontro customer_user_id o deliverer');
+      return null;
+    }
+
+    const { customer_user_id, deliverer_name } = infoResult.rows[0];
+
+    return await create({
+      user_id: customer_user_id,
+      title: 'Repartidor Asignado',
+      message: `Tu pedido ${order.order_number} fue asignado al repartidor ${deliverer_name}. Pronto saldra hacia tu domicilio.`,
+      notification_type: 'PEDIDO',
+      reference_id: order.id,
+      reference_type: 'order'
+    });
+  } catch (error) {
+    console.error('Error en notifyOrderAssigned:', error);
+    return null;
+  }
+};
+
+/**
  * Notificar llegada del repartidor al cliente
  * Envia notificacion visual y sonora en tiempo real
  * @param {Object} order - Datos del pedido con customer_user_id
@@ -465,6 +510,7 @@ module.exports = {
   notifySystem,
   create,
   notifyArrival,
+  notifyOrderAssigned,
   notifyNewOrderToStaff,
   notifyNewMaintenanceRequestToStaff,
   notifyMaintenanceArrival

@@ -879,7 +879,14 @@ const assign = async (id, delivererId, userId) => {
     throw new Error('Pedido no encontrado o no esta en estado valido para asignar');
   }
 
-  return result.rows[0];
+  const assignedOrder = result.rows[0];
+
+  // Notificar al cliente que su pedido tiene repartidor asignado (push FCM + WebSocket)
+  notificationService.notifyOrderAssigned(assignedOrder).catch(err => {
+    console.error('Error notificando asignacion de repartidor al cliente:', err);
+  });
+
+  return assignedOrder;
 };
 
 /**
@@ -3125,7 +3132,14 @@ const selfAssign = async (orderId, delivererId) => {
     throw new Error('No se pudo asignar el pedido. Puede que ya haya sido tomado por otro repartidor');
   }
 
-  return result.rows[0];
+  const assignedOrder = result.rows[0];
+
+  // Notificar al cliente que su pedido ya tiene repartidor (push FCM + WebSocket)
+  notificationService.notifyOrderAssigned(assignedOrder).catch(err => {
+    console.error('Error notificando autoasignacion al cliente:', err);
+  });
+
+  return assignedOrder;
 };
 
 /**

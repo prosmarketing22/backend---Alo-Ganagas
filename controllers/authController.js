@@ -10,6 +10,11 @@ const {
   MAX_FAILED_ATTEMPTS
 } = require('../models/authModel');
 
+// Roles usados desde el APK móvil (Capacitor) — token de larga duración
+// para que la sesión persista entre reaperturas del app.
+const MOBILE_ROLES = ['CLIENTE', 'REPARTIDOR'];
+const getTokenExpiry = (roleCode) => (MOBILE_ROLES.includes(roleCode) ? '365d' : '8h');
+
 /**
  * Login de usuario
  * POST /api/auth/login
@@ -84,7 +89,7 @@ const login = async (req, res) => {
     // Login exitoso - Actualizar ultimo login y resetear intentos
     await updateLastLogin(user.id);
 
-    // Generar token JWT
+    // Generar token JWT (larga duración para roles del APK móvil)
     const token = jwt.sign(
       {
         id: user.id,
@@ -93,7 +98,7 @@ const login = async (req, res) => {
         role_code: user.role_code
       },
       process.env.JWT_SECRET,
-      { expiresIn: '8h' }
+      { expiresIn: getTokenExpiry(user.role_code) }
     );
 
     // Responder con datos del usuario + permisos
@@ -280,7 +285,7 @@ const register = async (req, res) => {
         role_code: user.role_code
       },
       process.env.JWT_SECRET,
-      { expiresIn: '8h' }
+      { expiresIn: getTokenExpiry(user.role_code) }
     );
 
     res.status(201).json({

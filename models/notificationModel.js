@@ -163,6 +163,7 @@ const create = async (data) => {
   const created = result.rows[0];
 
   // Fire-and-forget: enviar push FCM si el usuario es CLIENTE o REPARTIDOR
+  // El servicio internamente reintenta y registra fallos en BD si todo falla.
   if (created) {
     pushNotificationService
       .sendPushToUser(user_id, {
@@ -170,7 +171,8 @@ const create = async (data) => {
         body: message,
         notification_type,
         reference_type: reference_type || null,
-        reference_id: reference_id || null
+        reference_id: reference_id || null,
+        notification_id: created.id
       })
       .catch((err) => console.error('[push] error fire-and-forget:', err.message));
   }

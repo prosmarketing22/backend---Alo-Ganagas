@@ -7,6 +7,7 @@ const pool = require('./config/db');
 const socketService = require('./services/socketService');
 const birthdayScheduler = require('./services/birthdayScheduler');
 const firebaseAdmin = require('./services/firebaseAdmin');
+const notificationRetryWorker = require('./services/notificationRetryWorker');
 
 // Inicializar Firebase Admin SDK (silencioso si faltan credenciales)
 firebaseAdmin.initialize();
@@ -75,7 +76,8 @@ const corsOptions = {
   origin: getAllowedOrigins(),
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization']
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  exposedHeaders: ['Content-Disposition', 'Content-Type', 'Content-Length']
 };
 app.use(cors(corsOptions));
 
@@ -289,4 +291,9 @@ server.listen(PORT, () => {
 
   // Iniciar scheduler de bonos de cumpleanos
   birthdayScheduler.start();
+
+  // Iniciar worker de reintentos de notificaciones FCM fallidas
+  notificationRetryWorker.start().catch((err) => {
+    console.error('[notification-retry-worker] No se pudo iniciar:', err.message);
+  });
 });
