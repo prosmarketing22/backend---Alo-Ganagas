@@ -4,7 +4,7 @@ const bcrypt = require('bcrypt');
 /**
  * Obtener todos los clientes con paginación y filtros
  */
-const getAll = async ({ page = 1, limit = 10, customer_type, loyalty_level, status, search, has_debt }) => {
+const getAll = async ({ page = 1, limit = 10, customer_type, loyalty_level, status, search, has_debt, follow_up }) => {
   const offset = (page - 1) * limit;
   let query = `
     SELECT
@@ -36,11 +36,18 @@ const getAll = async ({ page = 1, limit = 10, customer_type, loyalty_level, stat
       u.phone,
       u.birth_date,
       ref_u.full_name as referrer_name,
-      ref.referral_code as referrer_code
+      ref.referral_code as referrer_code,
+      lp.last_purchase_date
     FROM customers c
     JOIN users u ON c.user_id = u.id
     LEFT JOIN customers ref ON c.referrer_id = ref.id
     LEFT JOIN users ref_u ON ref.user_id = ref_u.id
+    LEFT JOIN (
+      SELECT customer_id, MAX(order_datetime) AS last_purchase_date
+      FROM orders
+      WHERE order_status NOT IN ('CANCELADO', 'DELETED') AND status = 1
+      GROUP BY customer_id
+    ) lp ON lp.customer_id = c.id
     WHERE c.status != 'deleted'
   `;
   const params = [];
@@ -63,6 +70,15 @@ const getAll = async ({ page = 1, limit = 10, customer_type, loyalty_level, stat
 
   if (has_debt === 'true') {
     query += ` AND c.pending_debt > 0`;
+  }
+
+  // Filtro de seguimiento (informativo): compara la ultima compra —o el registro
+  // si nunca compro— contra los 30 dias. Debe coincidir con INACTIVITY_DAYS del frontend.
+  const followUpRef = `COALESCE(lp.last_purchase_date, c.date_time_registration)`;
+  if (follow_up === 'stale') {
+    query += ` AND ${followUpRef} < NOW() - INTERVAL '30 days'`;
+  } else if (follow_up === 'ok') {
+    query += ` AND ${followUpRef} >= NOW() - INTERVAL '30 days'`;
   }
 
   if (search) {

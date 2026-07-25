@@ -4,6 +4,13 @@
 // Incluye retry con backoff exponencial y registro de fallos en BD.
 // ============================================================
 const userPushTokenModel = require('../models/userPushTokenModel');
+// NOTA: notificationModel se importa de forma PEREZOSA (lazy) dentro de las
+// funciones, NO en el tope. Motivo: notificationModel.js requiere este servicio
+// en su primera linea y usa `module.exports = {...}` al final; si lo requiriéramos
+// aquí al tope, capturaríamos un module.exports aún vacío ({}) y
+// `notificationModel.getUnreadCount` quedaría undefined para siempre (dependencia
+// circular), rompiendo TODO envío push con "getUnreadCount is not a function".
+const getNotificationModel = () => require('../models/notificationModel');
 const { getMessaging, isInvalidTokenError } = require('./firebaseAdmin');
 const pool = require('../config/db');
 
@@ -62,34 +69,47 @@ const logFailure = async (userId, payload, errorMessage) => {
  * Construir el mensaje FCM a partir del payload.
  * Aislado para reutilizar en el worker de reintentos.
  */
-const buildFcmMessage = ({ tokens, title, body, payloadData }) => ({
-  tokens: tokens.map((t) => (typeof t === 'string' ? t : t.token)),
-  notification: { title, body },
-  data: payloadData,
-  android: {
-    priority: 'high',
-    ttl: 60 * 60 * 1000, // 1 hora de vigencia para FCM
-    notification: {
-      channelId: 'aloganagas_default',
-      sound: 'default',
-      defaultSound: true,
-      defaultVibrateTimings: true,
+const buildFcmMessage = ({ tokens, title, body, payloadData, badgeCount }) => {
+  // notificationCount: pinta la burbuja/contador sobre el ícono del launcher
+  // cuando la app está cerrada (launchers compatibles). undefined => no se envía.
+  const hasBadge = Number.isInteger(badgeCount) && badgeCount >= 0;
+
+  return {
+    tokens: tokens.map((t) => (typeof t === 'string' ? t : t.token)),
+    notification: { title, body },
+    data: payloadData,
+    android: {
       priority: 'high',
-      visibility: 'public'
-    }
-  },
-  apns: {
-    headers: {
-      'apns-priority': '10'
+      ttl: 60 * 60 * 1000, // 1 hora de vigencia para FCM
+      notification: {
+        // Canal dedicado (importancia MAX + sonido propio). DEBE coincidir con
+        // PUSH_CHANNEL_ID del APK (usePushNotifications.js) y el default channel
+        // del AndroidManifest, o Android podría no mostrar/sonar la notificación.
+        channelId: 'aloganagas_pedidos',
+        // Sonido propio empaquetado en res/raw/notificacion.wav (sin extensión).
+        // En Android 8+ el sonido lo fija el canal; este valor cubre versiones
+        // previas. En 8+ es inofensivo.
+        sound: 'notificacion',
+        defaultVibrateTimings: true,
+        priority: 'high',
+        visibility: 'public',
+        ...(hasBadge ? { notificationCount: badgeCount } : {})
+      }
     },
-    payload: {
-      aps: {
-        sound: 'default',
-        contentAvailable: true
+    apns: {
+      headers: {
+        'apns-priority': '10'
+      },
+      payload: {
+        aps: {
+          sound: 'default',
+          contentAvailable: true,
+          ...(hasBadge ? { badge: badgeCount } : {})
+        }
       }
     }
-  }
-});
+  };
+};
 
 /**
  * Construir payload data (todos los valores deben ser strings para FCM).
@@ -149,7 +169,10 @@ const sendPushToUser = async (userId, payload) => {
       notification_id
     });
 
-    const message = buildFcmMessage({ tokens, title, body, payloadData });
+    // Contador de no leídas -> burbuja sobre el ícono (app cerrada). No crítico.
+    const badgeCount = await getNotificationModel().getUnreadCount(userId).catch(() => undefined);
+
+    const message = buildFcmMessage({ tokens, title, body, payloadData, badgeCount });
 
     let lastError = null;
     let response = null;
@@ -257,11 +280,14 @@ const retryFailure = async (failureRow) => {
       notification_id: payload.notification_id
     });
 
+    const badgeCount = await getNotificationModel().getUnreadCount(failureRow.user_id).catch(() => undefined);
+
     const message = buildFcmMessage({
       tokens,
       title: payload.title,
       body: payload.body,
-      payloadData
+      payloadData,
+      badgeCount
     });
 
     const response = await messaging.sendEachForMulticast(message);

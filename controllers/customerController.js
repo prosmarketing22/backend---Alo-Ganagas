@@ -5,7 +5,7 @@ const customerModel = require('../models/customerModel');
  */
 const getAll = async (req, res) => {
   try {
-    const { page, limit, customer_type, loyalty_level, status, search, has_debt } = req.query;
+    const { page, limit, customer_type, loyalty_level, status, search, has_debt, follow_up } = req.query;
     const result = await customerModel.getAll({
       page,
       limit,
@@ -13,7 +13,8 @@ const getAll = async (req, res) => {
       loyalty_level,
       status,
       search,
-      has_debt
+      has_debt,
+      follow_up
     });
 
     res.json({

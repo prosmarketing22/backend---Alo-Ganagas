@@ -49,6 +49,8 @@ const measurementUnitRoutes = require('./routes/measurementUnitRoutes');
 const productWarehouseStockRoutes = require('./routes/productWarehouseStockRoutes');
 const customerCreditRoutes = require('./routes/customerCreditRoutes');
 const profitReportRoutes = require('./routes/profitReportRoutes');
+const legalRoutes = require('./routes/legalRoutes');
+const legalModel = require('./models/legalModel');
 
 const app = express();
 const server = http.createServer(app);
@@ -222,6 +224,9 @@ app.use('/api/customer-credits', customerCreditRoutes);
 // Profit Reports (Reportes de utilidad - Solo GERENTE)
 app.use('/api/profit-reports', profitReportRoutes);
 
+// Legal (Politica de Privacidad y Terminos - lectura publica, edicion GERENTE)
+app.use('/api/legal', legalRoutes);
+
 // ========================================
 // RUTA DE PRUEBA
 // ========================================
@@ -246,6 +251,31 @@ app.use((req, res) => {
 });
 
 // ========================================
+// MANEJADOR GLOBAL DE ERRORES
+// ========================================
+// Garantiza que cualquier error (incluidos los de multer: tamaño/tipo de
+// archivo) se responda como JSON y no como HTML, evitando que el cliente
+// reviente al hacer response.json() y muestre un error opaco.
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  if (res.headersSent) {
+    return next(err);
+  }
+
+  // Errores de multer
+  if (err && (err.name === 'MulterError' || err.code === 'LIMIT_FILE_SIZE')) {
+    const message = err.code === 'LIMIT_FILE_SIZE'
+      ? 'El archivo es demasiado grande.'
+      : `Error al procesar el archivo: ${err.message}`;
+    return res.status(400).json({ success: false, message, error: message });
+  }
+
+  console.error('Error no controlado:', err);
+  const message = err?.message || 'Error interno del servidor';
+  res.status(err?.status || 500).json({ success: false, message, error: message });
+});
+
+// ========================================
 // INICIAR SERVIDOR
 // ========================================
 // Migración automática: asegurar allows_decimals en measurement_units
@@ -264,6 +294,16 @@ const ensureMeasurementUnitsDecimals = async () => {
   }
 };
 ensureMeasurementUnitsDecimals();
+
+// Migración automática: crear tabla de documentos legales y sembrar defaults
+const ensureLegalDocuments = async () => {
+  try {
+    await legalModel.ensureTable();
+  } catch (err) {
+    console.error('Error en migración legal_documents:', err.message);
+  }
+};
+ensureLegalDocuments();
 
 server.listen(PORT, () => {
   const { dbInfo, isLocalDb, isDockerNetwork } = pool;

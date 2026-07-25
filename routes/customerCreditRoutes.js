@@ -9,13 +9,20 @@ const { verificarRoles } = require('../middleware/rolMiddleware');
 const storage = multer.memoryStorage();
 const upload = multer({
   storage,
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB
+  limits: { fileSize: 25 * 1024 * 1024 }, // 25MB (el cliente recomprime imágenes)
   fileFilter: (req, file, cb) => {
-    const allowedTypes = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
-    if (allowedTypes.includes(file.mimetype)) {
+    // Aceptar imágenes, PDF y también mimetypes vacíos/genéricos que algunos
+    // dispositivos Android envían desde cámara/selector de archivos.
+    const mt = (file.mimetype || '').toLowerCase();
+    const allowed =
+      mt.startsWith('image/') ||
+      mt === 'application/pdf' ||
+      mt === '' ||
+      mt === 'application/octet-stream';
+    if (allowed) {
       cb(null, true);
     } else {
-      cb(new Error('Tipo de archivo no permitido. Use JPG, PNG, WEBP o PDF.'));
+      cb(new Error('Tipo de archivo no permitido. Use una imagen o PDF.'));
     }
   }
 });

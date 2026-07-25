@@ -49,7 +49,10 @@ const notifyOrderStatus = async (order) => {
         return null;
     }
 
-    return await notificationModel.create({
+    // Usa create() local (Ruta A): persiste, dispara push FCM y ADEMAS emite
+    // por WebSocket (new_notification + unread_count_update) para que la campana
+    // se actualice en vivo en el cliente.
+    return await create({
       user_id: userId,
       title,
       message,
@@ -79,7 +82,7 @@ const notifyGanagasMovement = async (movement, userId) => {
       message = `Se han descontado S/${Math.abs(movement.amount).toFixed(2)} de tu saldo GANAGAS. ${movement.description}`;
     }
 
-    return await notificationModel.create({
+    return await create({
       user_id: userId,
       title,
       message,
@@ -109,7 +112,7 @@ const notifyMaintenanceAvailable = async (customerId) => {
 
     const userId = customerResult.rows[0].user_id;
 
-    return await notificationModel.create({
+    return await create({
       user_id: userId,
       title: 'Mantenimiento Disponible',
       message: 'Ya puedes solicitar el mantenimiento gratuito de tu balón. ¡Agenda tu cita ahora!',
@@ -128,7 +131,7 @@ const notifyMaintenanceAvailable = async (customerId) => {
  */
 const notifyBirthday = async (userId) => {
   try {
-    return await notificationModel.create({
+    return await create({
       user_id: userId,
       title: 'Feliz Cumpleaños',
       message: '¡Feliz cumpleaños de parte de todo el equipo de Alo Ganagas! Hemos agregado un bono especial a tu cuenta.',
@@ -147,7 +150,7 @@ const notifyBirthday = async (userId) => {
  */
 const notifyReferralActivity = async (userId, message) => {
   try {
-    return await notificationModel.create({
+    return await create({
       user_id: userId,
       title: 'Actividad en tus Referidos',
       message,
@@ -166,7 +169,7 @@ const notifyReferralActivity = async (userId, message) => {
  */
 const notifyAlert = async (userId, title, message) => {
   try {
-    return await notificationModel.create({
+    return await create({
       user_id: userId,
       title,
       message,
@@ -185,7 +188,7 @@ const notifyAlert = async (userId, title, message) => {
  */
 const notifySystem = async (userId, title, message) => {
   try {
-    return await notificationModel.create({
+    return await create({
       user_id: userId,
       title,
       message,

@@ -9,18 +9,25 @@ const authMiddleware = require('../middleware/authMiddleware');
 const storage = multer.memoryStorage();
 
 const fileFilter = (req, file, cb) => {
-  const allowedTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
-  if (allowedTypes.includes(file.mimetype)) {
+  // Aceptar imágenes, PDF y mimetypes vacíos/genéricos que algunos
+  // dispositivos Android envían desde cámara/selector de archivos.
+  const mt = (file.mimetype || '').toLowerCase();
+  const allowed =
+    mt.startsWith('image/') ||
+    mt === 'application/pdf' ||
+    mt === '' ||
+    mt === 'application/octet-stream';
+  if (allowed) {
     cb(null, true);
   } else {
-    cb(new Error('Tipo de archivo no permitido. Solo se permiten imagenes (JPEG, PNG, WEBP)'), false);
+    cb(new Error('Tipo de archivo no permitido. Use una imagen o PDF.'), false);
   }
 };
 
 const uploadDeliveryVouchers = multer({
   storage,
   fileFilter,
-  limits: { fileSize: 5 * 1024 * 1024 }
+  limits: { fileSize: 25 * 1024 * 1024 } // 25MB (el cliente recomprime imágenes)
 }).fields([
   { name: 'delivery_vouchers', maxCount: 10 },
   { name: 'debt_vouchers', maxCount: 10 }
