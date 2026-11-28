@@ -1,97 +1,79 @@
 const profitReportModel = require('../models/profitReportModel');
 
 /**
- * Obtener reporte de utilidad por producto
+ * Reporte de utilidad (solo GERENTE).
+ * Todos los endpoints aceptan los mismos filtros por query string:
+ * date_from, date_to (YYYY-MM-DD, hora de Lima), product_ids, product_type, balloon_type,
+ * brand_id, customer_id, staff_id (base o repartidor), order_status, bonus_concept,
+ * reward_origin. Ver models/profitReportModel.js para las reglas de cálculo.
  */
-const getByProduct = async (req, res) => {
+const handle = (label, run) => async (req, res) => {
   try {
-    const filters = {
-      date_from: req.query.date_from,
-      date_to: req.query.date_to,
-      product_id: req.query.product_id,
-      brand_id: req.query.brand_id,
-      product_type: req.query.product_type,
-      page: req.query.page || 1,
-      limit: req.query.limit || 20
-    };
-
-    const result = await profitReportModel.getByProduct(filters);
+    const filters = profitReportModel.normalizeFilters(req.query);
+    const result = await run(filters, req);
+    if (result === null) {
+      return res.status(404).json({ success: false, error: 'Registro no encontrado' });
+    }
     res.json({ success: true, ...result });
   } catch (error) {
-    console.error('Error en getByProduct profit:', error);
-    res.status(500).json({
-      success: false,
-      error: 'Error al obtener reporte de utilidad por producto'
-    });
+    console.error(`Error en reporte de utilidad (${label}):`, error);
+    res.status(500).json({ success: false, error: `Error al obtener ${label}` });
   }
 };
 
-/**
- * Obtener reporte de utilidad por marca
- */
-const getByBrand = async (req, res) => {
-  try {
-    const filters = {
-      date_from: req.query.date_from,
-      date_to: req.query.date_to
-    };
+/** GET /summary - Tarjetas del período */
+const getSummary = handle('el resumen de utilidad', async (filters) => ({
+  data: await profitReportModel.getSummary(filters),
+  filters
+}));
 
-    const data = await profitReportModel.getByBrand(filters);
-    res.json({ success: true, data });
-  } catch (error) {
-    console.error('Error en getByBrand profit:', error);
-    res.status(500).json({
-      success: false,
-      error: 'Error al obtener reporte por marca'
-    });
-  }
-};
+/** GET /by-product - Utilidad por producto */
+const getByProduct = handle('la utilidad por producto', async (filters) => ({
+  data: await profitReportModel.getByProduct(filters)
+}));
 
-/**
- * Obtener reporte de utilidad por tipo de producto
- */
-const getByProductType = async (req, res) => {
-  try {
-    const filters = {
-      date_from: req.query.date_from,
-      date_to: req.query.date_to
-    };
+/** GET /orders - Detalle de ventas (utilidad por pedido) */
+const getOrders = handle('el detalle de ventas', async (filters) =>
+  profitReportModel.getOrders(filters)
+);
 
-    const data = await profitReportModel.getByProductType(filters);
-    res.json({ success: true, data });
-  } catch (error) {
-    console.error('Error en getByProductType profit:', error);
-    res.status(500).json({
-      success: false,
-      error: 'Error al obtener reporte por tipo'
-    });
-  }
-};
+/** GET /orders/:id - Desglose de un pedido */
+const getOrderDetail = handle('el detalle del pedido', async (filters, req) => {
+  const orderId = parseInt(req.params.id, 10);
+  if (!Number.isInteger(orderId) || orderId <= 0) return null;
+  const data = await profitReportModel.getOrderDetail(orderId);
+  return data ? { data } : null;
+});
 
-/**
- * Obtener resumen general de utilidades
- */
-const getSummary = async (req, res) => {
-  try {
-    const filters = {
-      date_from: req.query.date_from,
-      date_to: req.query.date_to
-    };
+/** GET /bonuses - Bonos Ganagas generados, utilizados y saldo pendiente */
+const getBonuses = handle('los bonos Ganagas', async (filters) => {
+  const { pagination, ...data } = await profitReportModel.getBonuses(filters);
+  return { data, pagination };
+});
 
-    const data = await profitReportModel.getSummary(filters);
-    res.json({ success: true, data });
-  } catch (error) {
-    console.error('Error en getSummary profit:', error);
-    res.status(500).json({
-      success: false,
-      error: 'Error al obtener resumen de utilidades'
-    });
-  }
-};
+/** GET /expenses - Otros costos y gastos (gastos de caja prorrateados) */
+const getExpenses = handle('los otros costos y gastos', async (filters) => ({
+  data: await profitReportModel.getExpenses(filters)
+}));
+
+/** GET /filters - Catálogos de los filtros */
+const getFilterOptions = handle('los filtros del reporte', async () => ({
+  data: await profitReportModel.getFilterOptions()
+}));
+
+/** GET /export - Reporte completo para Excel */
+const getExport = handle('la exportación del reporte', async (filters) => ({
+  data: await profitReportModel.getExport(filters),
+  filters
+}));
 
 module.exports = {
+  getSummary,
   getByProduct,
-  getByBrand,
-  getByProductType,
-  getSummary
+  getOrders,
+  getOrderDetail,
+  getBonuses,
+  getExpenses,
+  getFilterOptions,
+  getExport
 };

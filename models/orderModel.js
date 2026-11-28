@@ -5,7 +5,13 @@ const inventoryService = require('../services/inventoryService');
 const orderPaymentModel = require('./orderPaymentModel');
 const cashRegisterModel = require('./cashRegisterModel');
 const customerCreditModel = require('./customerCreditModel');
+const creditRiskService = require('../services/creditRiskService');
 const emptyContainerStockModel = require('./emptyContainerStockModel');
+
+// Estado de cobro del crédito de cada pedido (FIFO sobre el libro mayor del cliente).
+// Compartido con el historial de ventas: ver models/sqlFragments/orderCreditStatus.js
+const { CREDIT_STATUS_JOIN, CREDIT_STATUS_COLUMNS } = require('./sqlFragments/orderCreditStatus');
+const { ORDER_ORIGIN_JOIN, ORDER_ORIGIN_COLUMNS } = require('./sqlFragments/orderOrigin');
 
 /**
  * Generar numero de pedido unico
@@ -35,8 +41,19 @@ const generateOrderNumber = async () => {
   return `${prefix}${sequence.toString().padStart(4, '0')}`;
 };
 
+// Inicio de mañana en hora de Lima (UTC-5) como timestamptz, para separar
+// los pedidos "para despachar hoy" de los programados para otra fecha.
+const LIMA_TOMORROW_START_SQL = `((date_trunc('day', NOW() AT TIME ZONE 'America/Lima') + INTERVAL '1 day') AT TIME ZONE 'America/Lima')`;
+const OPEN_ORDER_SQL = `o.order_status NOT IN ('ENTREGADO', 'CANCELADO')`;
+
 /**
  * Obtener todos los pedidos con paginacion y filtros
+ *
+ * dispatch:
+ *  - 'today'     pedidos abiertos para despachar hoy: inmediatos ("lo antes posible")
+ *                + programados para hoy o atrasados de días anteriores
+ *  - 'scheduled' pedidos abiertos programados a partir de mañana (por fecha de entrega)
+ * schedule_type: 'scheduled' | 'immediate'
  */
 const getAll = async (filters = {}) => {
   const {
@@ -50,7 +67,9 @@ const getAll = async (filters = {}) => {
     is_credit,
     date_from,
     date_to,
-    search
+    search,
+    dispatch,
+    schedule_type
   } = filters;
 
   const offset = (page - 1) * limit;
@@ -101,6 +120,24 @@ const getAll = async (filters = {}) => {
     params.push(date_to);
   }
 
+  // Orden por defecto: los más recientes primero
+  let orderBy = 'o.order_datetime DESC';
+
+  if (dispatch === 'today') {
+    whereClause += ` AND ${OPEN_ORDER_SQL} AND (o.scheduled_at IS NULL OR o.scheduled_at < ${LIMA_TOMORROW_START_SQL})`;
+    // Programados primero (por hora de entrega) y luego inmediatos (el que más espera primero)
+    orderBy = 'o.scheduled_at ASC NULLS LAST, o.order_datetime ASC';
+  } else if (dispatch === 'scheduled') {
+    whereClause += ` AND ${OPEN_ORDER_SQL} AND o.scheduled_at >= ${LIMA_TOMORROW_START_SQL}`;
+    orderBy = 'o.scheduled_at ASC, o.order_datetime ASC';
+  }
+
+  if (schedule_type === 'scheduled') {
+    whereClause += ` AND o.scheduled_at IS NOT NULL`;
+  } else if (schedule_type === 'immediate') {
+    whereClause += ` AND o.scheduled_at IS NULL`;
+  }
+
   if (search) {
     whereClause += ` AND (
       o.order_number ILIKE $${paramIndex}
@@ -111,6 +148,7 @@ const getAll = async (filters = {}) => {
       OR o.delivery_address ILIKE $${paramIndex}
       OR o.order_status::text ILIKE $${paramIndex}
       OR o.payment_method::text ILIKE $${paramIndex}
+      OR o.actual_payment_method ILIKE $${paramIndex}
       OR CAST(o.total AS TEXT) ILIKE $${paramIndex}
       OR EXISTS (
         SELECT 1 FROM order_details od
@@ -141,20 +179,25 @@ const getAll = async (filters = {}) => {
       o.order_status, o.delivery_address, o.delivery_reference,
       o.latitude, o.longitude, o.subtotal, o.discount,
       o.ganagas_balance_used, o.total, o.payment_method,
+      o.actual_payment_method,
       o.amount_paid, o.change_amount, o.is_credit,
-      o.order_datetime, o.confirmation_datetime, o.assignment_datetime,
+      o.order_datetime, o.scheduled_at, o.confirmation_datetime, o.assignment_datetime,
       o.in_transit_datetime, o.delivery_datetime, o.notes, o.status,
       u.full_name AS customer_name,
       u.phone AS customer_phone,
       c.address AS customer_address,
       c.district AS customer_district,
-      du.full_name AS deliverer_name
+      du.full_name AS deliverer_name,
+      ${ORDER_ORIGIN_COLUMNS},
+      ${CREDIT_STATUS_COLUMNS}
     FROM orders o
     LEFT JOIN customers c ON o.customer_id = c.id
     LEFT JOIN users u ON c.user_id = u.id
     LEFT JOIN users du ON o.deliverer_id = du.id
+    ${ORDER_ORIGIN_JOIN}
+    ${CREDIT_STATUS_JOIN}
     ${whereClause}
-    ORDER BY o.order_datetime DESC
+    ORDER BY ${orderBy}
     LIMIT $${paramIndex++} OFFSET $${paramIndex}
   `;
   params.push(limit, offset);
@@ -173,6 +216,71 @@ const getAll = async (filters = {}) => {
 };
 
 /**
+ * Calendario de pedidos programados entre dos fechas de Lima (inclusive).
+ * Incluye todos los estados (menos eliminados) y el resumen de productos.
+ * @param {string} from 'YYYY-MM-DD'
+ * @param {string} to   'YYYY-MM-DD'
+ */
+const getCalendar = async (from, to) => {
+  const result = await pool.query(`
+    SELECT
+      o.id, o.order_number, o.order_status, o.scheduled_at, o.order_datetime,
+      o.total, o.payment_method, o.actual_payment_method, o.is_credit,
+      o.notes, o.delivery_address, o.delivery_reference, o.deliverer_id,
+      u.full_name AS customer_name,
+      u.phone AS customer_phone,
+      c.district AS customer_district,
+      du.full_name AS deliverer_name,
+      ${ORDER_ORIGIN_COLUMNS},
+      COALESCE((
+        SELECT json_agg(json_build_object('name', p.name, 'quantity', od.quantity) ORDER BY od.id)
+        FROM order_details od
+        JOIN products p ON p.id = od.product_id
+        WHERE od.order_id = o.id AND od.status = 1
+      ), '[]'::json) AS items
+    FROM orders o
+    LEFT JOIN customers c ON o.customer_id = c.id
+    LEFT JOIN users u ON c.user_id = u.id
+    LEFT JOIN users du ON o.deliverer_id = du.id
+    ${ORDER_ORIGIN_JOIN}
+    WHERE o.status != 0
+      AND o.order_status != 'DELETED'
+      AND o.scheduled_at IS NOT NULL
+      AND o.scheduled_at >= ($1::date::timestamp AT TIME ZONE 'America/Lima')
+      AND o.scheduled_at < (($2::date + 1)::timestamp AT TIME ZONE 'America/Lima')
+    ORDER BY o.scheduled_at ASC, o.id ASC
+  `, [from, to]);
+  return result.rows;
+};
+
+/**
+ * Conteos para la agenda de despacho del panel (pedidos abiertos):
+ * hoy (inmediatos + programados para hoy + atrasados) y próximos días.
+ */
+const getDispatchCounts = async () => {
+  // "Atrasado" = programado cuya hora ya pasó y aún no sale a reparto
+  const lateSql = `(o.scheduled_at < NOW() AND o.order_status <> 'EN_CAMINO')`;
+  const result = await pool.query(`
+    SELECT
+      COUNT(*) FILTER (WHERE o.scheduled_at IS NULL OR o.scheduled_at < ${LIMA_TOMORROW_START_SQL}) AS today,
+      COUNT(*) FILTER (WHERE o.scheduled_at IS NULL) AS immediate,
+      COUNT(*) FILTER (WHERE o.scheduled_at < ${LIMA_TOMORROW_START_SQL} AND NOT ${lateSql}) AS scheduled_today,
+      COUNT(*) FILTER (WHERE ${lateSql}) AS overdue,
+      COUNT(*) FILTER (WHERE o.scheduled_at >= ${LIMA_TOMORROW_START_SQL}) AS upcoming
+    FROM orders o
+    WHERE o.status != 0 AND o.order_status != 'DELETED' AND ${OPEN_ORDER_SQL}
+  `);
+  const row = result.rows[0] || {};
+  return {
+    today: parseInt(row.today || 0),
+    immediate: parseInt(row.immediate || 0),
+    scheduled_today: parseInt(row.scheduled_today || 0),
+    overdue: parseInt(row.overdue || 0),
+    upcoming: parseInt(row.upcoming || 0)
+  };
+};
+
+/**
  * Obtener pedido por ID con detalles
  */
 const getById = async (id) => {
@@ -186,12 +294,18 @@ const getById = async (id) => {
       c.ganagas_balance,
       c.pending_debt,
       c.credit_limit,
+      c.payment_behavior AS customer_payment_behavior,
+      c.risk_reason AS customer_risk_reason,
       du.full_name AS deliverer_name,
-      du.phone AS deliverer_phone
+      du.phone AS deliverer_phone,
+      ${ORDER_ORIGIN_COLUMNS},
+      ${CREDIT_STATUS_COLUMNS}
     FROM orders o
     LEFT JOIN customers c ON o.customer_id = c.id
     LEFT JOIN users u ON c.user_id = u.id
     LEFT JOIN users du ON o.deliverer_id = du.id
+    ${ORDER_ORIGIN_JOIN}
+    ${CREDIT_STATUS_JOIN}
     WHERE o.id = $1
   `;
   const orderResult = await pool.query(orderQuery, [id]);
@@ -206,6 +320,7 @@ const getById = async (id) => {
       p.code AS product_code,
       p.name AS product_name,
       p.product_type,
+      p.image_path,
       p.is_exchangeable,
       p.container_price AS current_container_price
     FROM order_details od
@@ -572,7 +687,8 @@ const createFromPortal = async (data, userId) => {
     ganagas_amount = 0,
     notes,
     details,
-    voucher_path = null
+    voucher_path = null,
+    scheduled_at = null // Pedido programado (ya validado contra el horario de atención)
   } = data;
 
   if (!details || details.length === 0) {
@@ -675,27 +791,23 @@ const createFromPortal = async (data, userId) => {
       orderNotes = orderNotes ? `${orderNotes} | ${autoNote}` : autoNote;
     }
 
-    // Validate GANAGAS balance usage
+    // Validate GANAGAS balance usage (portal): el cliente puede usar su saldo como
+    // descuento cuando tiene al menos el mínimo configurado (MINIMO_USO_SALDO).
+    // Se descuenta hasta cubrir el total del pedido; el resto queda en su saldo.
     let ganagasUsed = 0;
     if (use_ganagas_balance && ganagas_amount > 0) {
-      const minBalanceQuery = await client.query(
-        "SELECT value FROM business_settings WHERE key = 'MINIMO_USO_SALDO'"
-      );
-      const minBalance = minBalanceQuery.rows[0]?.value;
-      const minBalanceNum = parseFloat(minBalance) || 5;
+      const minBalanceNum = parseFloat(await getConfigValue(client, 'MINIMO_USO_SALDO')) || 5;
 
       if (parseFloat(customer.ganagas_balance) < minBalanceNum) {
         throw new Error(`Saldo minimo para usar: S/${minBalanceNum.toFixed(2)}`);
       }
 
-      if (parseFloat(ganagas_amount) < minBalanceNum) {
-        throw new Error(`El monto minimo a utilizar es S/${minBalanceNum.toFixed(2)}`);
-      }
-
       if (parseFloat(customer.pending_debt) > 0) {
         throw new Error('No puede usar saldo GANAGAS con deuda pendiente');
       }
-      ganagasUsed = Math.min(ganagas_amount, parseFloat(customer.ganagas_balance), subtotal);
+      ganagasUsed = Math.round(
+        Math.min(parseFloat(ganagas_amount), parseFloat(customer.ganagas_balance), subtotal - discount) * 100
+      ) / 100;
     }
 
     const total = subtotal - discount - ganagasUsed;
@@ -717,8 +829,8 @@ const createFromPortal = async (data, userId) => {
         subtotal, discount, ganagas_balance_used, total,
         payment_method, is_credit, notes, voucher_path,
         order_datetime, confirmation_datetime, date_time_register,
-        status, user_id_register
-      ) VALUES ($1, $2, 'CONFIRMADO', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), NOW(), NOW(), 1, $15)
+        status, user_id_register, scheduled_at
+      ) VALUES ($1, $2, 'CONFIRMADO', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), NOW(), NOW(), 1, $15, $16)
       RETURNING *
     `;
     const orderResult = await client.query(orderQuery, [
@@ -736,7 +848,8 @@ const createFromPortal = async (data, userId) => {
       isCredit,
       orderNotes || null,
       voucher_path,
-      userId
+      userId,
+      scheduled_at
     ]);
 
     const order = orderResult.rows[0];
@@ -1259,6 +1372,7 @@ const deliver = async (id, deliveryData, userId) => {
     const orderQuery = `
       SELECT o.*, c.id AS cust_id, c.ganagas_balance, c.pending_debt,
              c.first_purchase_date, c.maintenance_purchase_count,
+             c.payment_behavior AS customer_payment_behavior,
              o.deliverer_id
       FROM orders o
       JOIN customers c ON o.customer_id = c.id
@@ -1734,8 +1848,17 @@ const deliver = async (id, deliveryData, userId) => {
       ]);
     }
 
+    // Pedido registrado a crédito, pero el cliente quedó en riesgo de cobranza
+    // y el repartidor cobró con otro método: deja de ser crédito.
+    const riskPaidAtDelivery = order.is_credit &&
+      order.customer_payment_behavior === 'RIESGO' &&
+      (actual_payment_method || order.payment_method) !== 'CREDITO';
+    if (riskPaidAtDelivery) {
+      await client.query('UPDATE orders SET is_credit = false WHERE id = $1', [id]);
+    }
+
     // Update debt if credit sale and register credit transaction
-    if (order.is_credit) {
+    if (order.is_credit && !riskPaidAtDelivery) {
       // Validar límite de crédito antes de incrementar deuda
       const creditValidation = await customerCreditModel.validateCreditLimit(order.cust_id, order.total);
       if (!creditValidation.allowed) {
@@ -1990,6 +2113,10 @@ const deliver = async (id, deliveryData, userId) => {
 
     await client.query('COMMIT');
 
+    // Riesgo de cobranza: un pedido pagado en la entrega o un nuevo crédito
+    // puede cambiar la calificación (no bloquea la respuesta)
+    creditRiskService.reevaluateCustomer(order.cust_id);
+
     // Notificar al cliente sobre la entrega
     const deliveredOrder = { ...order, order_status: 'ENTREGADO' };
     notificationService.notifyOrderStatus(deliveredOrder).catch(err => {
@@ -2186,12 +2313,14 @@ const getByDeliverer = async (delivererId, status = null) => {
       o.id, o.order_number, o.order_status,
       o.delivery_address, o.delivery_reference,
       o.latitude, o.longitude, o.total, o.payment_method,
-      o.order_datetime, o.assignment_datetime,
+      o.order_datetime, o.scheduled_at, o.assignment_datetime,
       u.full_name AS customer_name,
       u.phone AS customer_phone,
       c.ganagas_balance,
       c.pending_debt,
       c.credit_limit,
+      c.payment_behavior AS customer_payment_behavior,
+      c.risk_reason AS customer_risk_reason,
       COALESCE(
         (SELECT json_agg(json_build_object(
           'product_id', od.product_id,
@@ -2252,7 +2381,7 @@ const getPending = async () => {
     SELECT
       o.id, o.order_number, o.order_status,
       o.delivery_address, o.delivery_reference,
-      o.total, o.payment_method, o.order_datetime,
+      o.total, o.payment_method, o.order_datetime, o.scheduled_at,
       u.full_name AS customer_name,
       u.phone AS customer_phone
     FROM orders o
@@ -2802,7 +2931,7 @@ const getByDelivererWithPreregistration = async (delivererId, status = null) => 
       o.id, o.order_number, o.order_status,
       o.delivery_address, o.delivery_reference,
       o.latitude, o.longitude, o.total, o.payment_method,
-      o.order_datetime, o.assignment_datetime, o.arrived_at,
+      o.order_datetime, o.scheduled_at, o.assignment_datetime, o.arrived_at,
       o.payment_preregistered_by, o.payment_preregistered_at,
       o.payment_preregistered_details,
       o.exchange_preregistered_by, o.exchange_preregistered_at,
@@ -2813,6 +2942,8 @@ const getByDelivererWithPreregistration = async (delivererId, status = null) => 
       c.ganagas_balance,
       c.pending_debt,
       c.credit_limit,
+      c.payment_behavior AS customer_payment_behavior,
+      c.risk_reason AS customer_risk_reason,
       pu.full_name AS payment_preregistered_by_name,
       eu.full_name AS exchange_preregistered_by_name,
       COALESCE(
@@ -2821,6 +2952,7 @@ const getByDelivererWithPreregistration = async (delivererId, status = null) => 
           'product_id', od.product_id,
           'product_name', p.name,
           'product_type', p.product_type,
+          'image_path', p.image_path,
           'quantity', od.quantity,
           'unit_price', od.unit_price,
           'subtotal', od.subtotal,
@@ -2943,7 +3075,7 @@ const getOrdersForPreregistration = async (filters = {}) => {
       o.id, o.order_number, o.customer_id, o.deliverer_id,
       o.order_status, o.delivery_address, o.delivery_reference,
       o.total, o.payment_method,
-      o.order_datetime, o.assignment_datetime,
+      o.order_datetime, o.scheduled_at, o.assignment_datetime,
       o.payment_preregistered_by IS NOT NULL AS has_payment_preregistered,
       o.exchange_preregistered_by IS NOT NULL AS has_exchange_preregistered,
       o.payment_preregistered_details,
@@ -2959,6 +3091,7 @@ const getOrdersForPreregistration = async (filters = {}) => {
           'product_id', od.product_id,
           'product_name', p.name,
           'product_type', p.product_type,
+          'image_path', p.image_path,
           'quantity', od.quantity,
           'unit_price', od.unit_price,
           'subtotal', od.subtotal,
@@ -3039,17 +3172,21 @@ const getAvailableForSelfAssign = async () => {
       o.id, o.order_number, o.order_status,
       o.delivery_address, o.delivery_reference,
       o.latitude, o.longitude, o.total, o.payment_method,
-      o.order_datetime, o.confirmation_datetime, o.notes,
+      o.order_datetime, o.scheduled_at, o.confirmation_datetime, o.notes,
       u.full_name AS customer_name,
       u.phone AS customer_phone,
       c.ganagas_balance,
       c.pending_debt,
+      c.credit_limit,
+      c.payment_behavior AS customer_payment_behavior,
+      c.risk_reason AS customer_risk_reason,
       COALESCE(
         (SELECT json_agg(json_build_object(
           'id', od.id,
           'product_id', od.product_id,
           'product_name', p.name,
           'product_type', p.product_type,
+          'image_path', p.image_path,
           'quantity', od.quantity,
           'unit_price', od.unit_price,
           'subtotal', od.subtotal,
@@ -3276,6 +3413,8 @@ const softDelete = async (id, userId) => {
 module.exports = {
   generateOrderNumber,
   getAll,
+  getDispatchCounts,
+  getCalendar,
   getById,
   create,
   createFromPortal,

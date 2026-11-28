@@ -1,10 +1,159 @@
 const pool = require('../config/db');
 const cashRegisterModel = require('./cashRegisterModel');
+const customerHistoryModel = require('./customerHistoryModel');
+const { buildLedger, suggestPaymentBehavior } = require('../services/creditLedgerService');
+const {
+  isValidPaymentBehavior,
+  canEditPaymentBehavior,
+  PAYMENT_BEHAVIOR_LABELS
+} = require('../utils/customerConstants');
 
 /**
  * Modelo para gestión de créditos de clientes
  * Maneja transacciones de crédito (cargos y abonos) y asignaciones de cobro
  */
+
+/**
+ * Deuda vencida del cliente (requiere el alias `c` = customers).
+ * La deuda actual (c.pending_debt) se atribuye a los cargos más recientes
+ * (equivale a aplicar los abonos FIFO, igual que orderModel.CREDIT_STATUS_JOIN);
+ * lo pendiente de cargos cuyo vencimiento ya pasó es deuda vencida.
+ */
+const OVERDUE_DEBT_JOIN = `
+  LEFT JOIN LATERAL (
+    SELECT
+      COALESCE(SUM(LEAST(x.amount, GREATEST(c.pending_debt - x.newer_charges, 0))), 0) AS overdue_debt,
+      MIN(x.due_date) FILTER (WHERE LEAST(x.amount, GREATEST(c.pending_debt - x.newer_charges, 0)) > 0) AS oldest_overdue_due_date
+    FROM (
+      SELECT
+        t.amount,
+        t.due_date,
+        COALESCE(SUM(t.amount) OVER (ORDER BY t.id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS newer_charges
+      FROM customer_credit_transactions t
+      WHERE t.customer_id = c.id
+        AND t.transaction_type = 'CARGO'
+        AND t.status = 'active'
+        AND c.pending_debt > 0
+    ) x
+    WHERE x.due_date < (NOW() AT TIME ZONE 'America/Lima')::date
+  ) od ON true
+`;
+
+/**
+ * Reevalúa el riesgo de cobranza del cliente tras un cobro ya confirmado.
+ * require diferido: creditRiskService depende de este modelo.
+ */
+const reevaluateCreditRisk = (customerId) => {
+  require('../services/creditRiskService').reevaluateCustomer(customerId);
+};
+
+/**
+ * Error con código HTTP para que el controlador responda el estado correcto.
+ */
+const httpError = (status, message) => {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+};
+
+// ============================================
+// COMPORTAMIENTO DE PAGO
+// ============================================
+
+/**
+ * Aplica la calificación de comportamiento de pago al registrar un cobro.
+ * - Sin valor: conserva la calificación vigente.
+ * - Solo Gerencia puede cambiarla (Base/Repartidor la registran tal cual está).
+ * - Todo cambio queda en el historial del cliente.
+ * @returns {Promise<string>} calificación vigente después del cobro
+ */
+const applyPaymentBehavior = async (db, { customerId, behavior, actor, source, notes }) => {
+  const current = await db.query('SELECT payment_behavior FROM customers WHERE id = $1', [customerId]);
+  if (current.rows.length === 0) throw httpError(404, 'Cliente no encontrado');
+  const currentBehavior = current.rows[0].payment_behavior;
+
+  if (behavior === undefined || behavior === null || behavior === '' || behavior === currentBehavior) {
+    return currentBehavior;
+  }
+  if (!isValidPaymentBehavior(behavior)) {
+    throw httpError(400, 'Comportamiento de pago inválido. Valores permitidos: PUNTUAL, DEMORA, RIESGO');
+  }
+  if (!canEditPaymentBehavior(actor?.role_code)) {
+    throw httpError(403, 'Solo Gerencia puede modificar el comportamiento de pago');
+  }
+
+  await db.query(
+    `UPDATE customers
+     SET payment_behavior = $2, user_id_modification = $3, date_time_modification = NOW()
+     WHERE id = $1`,
+    [customerId, behavior, actor?.id || null]
+  );
+  await customerHistoryModel.log(db, {
+    customerId,
+    action: customerHistoryModel.ACTIONS.COMPORTAMIENTO_PAGO,
+    changes: [{
+      field: 'payment_behavior',
+      label: 'Comportamiento de pago',
+      from: PAYMENT_BEHAVIOR_LABELS[currentBehavior] || currentBehavior,
+      to: PAYMENT_BEHAVIOR_LABELS[behavior]
+    }],
+    actor,
+    source,
+    notes
+  });
+  return behavior;
+};
+
+// ============================================
+// LIBRO DE CRÉDITOS (vencimientos y puntualidad)
+// ============================================
+
+/**
+ * Transacciones activas para construir el libro FIFO.
+ * @param {number|null} customerId - null = todos los clientes
+ */
+const getLedgerTransactions = async (customerId = null) => {
+  const params = [];
+  let where = `WHERE t.status = 'active'`;
+  if (customerId) {
+    params.push(customerId);
+    where += ` AND t.customer_id = $1`;
+  }
+  const result = await pool.query(`
+    SELECT
+      t.id, t.customer_id, t.transaction_type, t.origin, t.amount,
+      t.previous_debt, t.new_debt, t.order_id, t.description,
+      t.payment_method, t.voucher_path, t.payment_behavior,
+      t.date_time_registration,
+      to_char(t.due_date, 'YYYY-MM-DD') AS due_date,
+      t.credit_days,
+      o.order_number,
+      u_collected.full_name AS collected_by_name,
+      u_registered.full_name AS registered_by_name
+    FROM customer_credit_transactions t
+    LEFT JOIN orders o ON o.id = t.order_id
+    LEFT JOIN users u_collected ON u_collected.id = t.collected_by
+    LEFT JOIN users u_registered ON u_registered.id = t.user_id_registration
+    ${where}
+    ORDER BY t.customer_id, t.id
+  `, params);
+  return result.rows;
+};
+
+/**
+ * Libro de créditos de un cliente: créditos con vencimiento y estado,
+ * pagos con su aplicación, indicadores y calificación sugerida.
+ */
+const getCustomerLedger = async (customerId) => {
+  const transactions = await getLedgerTransactions(customerId);
+  const ledger = buildLedger(transactions);
+  return {
+    ...ledger,
+    charges: [...ledger.charges].reverse(),
+    payments: [...ledger.payments].reverse(),
+    suggestion: suggestPaymentBehavior(ledger.summary)
+  };
+};
 
 // ============================================
 // CONSULTAS DE TRANSACCIONES
@@ -169,6 +318,9 @@ const getByCustomer = async (customerId, filters = {}) => {
       cct.payment_method,
       cct.collection_date,
       cct.date_time_registration,
+      to_char(cct.due_date, 'YYYY-MM-DD') AS due_date,
+      cct.credit_days,
+      cct.payment_behavior,
       o.order_number,
       u_collected.full_name AS collected_by_name,
       u_registered.full_name AS registered_by_name
@@ -187,11 +339,15 @@ const getByCustomer = async (customerId, filters = {}) => {
     SELECT
       c.id,
       c.credit_limit,
+      c.credit_days,
       c.pending_debt,
+      c.payment_behavior,
+      od.overdue_debt,
       u.full_name,
       u.phone
     FROM customers c
     JOIN users u ON c.user_id = u.id
+    ${OVERDUE_DEBT_JOIN}
     WHERE c.id = $1
   `;
   const customerResult = await pool.query(customerQuery, [customerId]);
@@ -259,7 +415,10 @@ const getCustomersWithDebt = async (filters = {}) => {
     SELECT
       c.id,
       c.credit_limit,
+      c.credit_days,
       c.pending_debt,
+      c.payment_behavior,
+      od.overdue_debt,
       (c.credit_limit - c.pending_debt) AS available_credit,
       u.full_name,
       u.phone,
@@ -278,6 +437,7 @@ const getCustomersWithDebt = async (filters = {}) => {
       ) AS total_transactions
     FROM customers c
     JOIN users u ON c.user_id = u.id
+    ${OVERDUE_DEBT_JOIN}
     ${whereClause}
     ${orderClause}
     LIMIT $${paramIndex++} OFFSET $${paramIndex}
@@ -404,10 +564,16 @@ const createCharge = async (data, client = null) => {
 // ============================================
 
 /**
- * Registrar pago/abono de deuda
+ * Registrar pago/abono de deuda.
+ * Debe ejecutarse dentro de una transacción (client) porque también aplica la
+ * calificación de comportamiento de pago y la guarda en el abono.
+ * @param {Object} data
+ * @param {string} data.payment_behavior - PUNTUAL | DEMORA | RIESGO (opcional; solo Gerencia la cambia)
+ * @param {Object} data.actor - { id, role_code } de quien registra
+ * @param {string} data.source - módulo desde el que se registra (historial)
  */
-const createPayment = async (data, client = null) => {
-  const dbClient = client || pool;
+const createPayment = async (data, client) => {
+  const dbClient = client;
   const {
     customer_id,
     amount,
@@ -415,15 +581,18 @@ const createPayment = async (data, client = null) => {
     voucher_path = null,
     description = null,
     collected_by,
-    user_id
+    user_id,
+    payment_behavior,
+    actor = { id: user_id },
+    source = customerHistoryModel.SOURCES.COBRO
   } = data;
 
-  // Obtener deuda actual
-  const customerQuery = `SELECT pending_debt FROM customers WHERE id = $1`;
+  // Obtener deuda actual (bloqueando la fila del cliente hasta terminar)
+  const customerQuery = `SELECT pending_debt FROM customers WHERE id = $1 FOR UPDATE`;
   const customerResult = await dbClient.query(customerQuery, [customer_id]);
 
   if (customerResult.rows.length === 0) {
-    throw new Error('Cliente no encontrado');
+    throw httpError(404, 'Cliente no encontrado');
   }
 
   const previousDebt = parseFloat(customerResult.rows[0].pending_debt);
@@ -433,20 +602,29 @@ const createPayment = async (data, client = null) => {
   // Determinar origen
   const origin = newDebt === 0 ? 'PAGO_TOTAL' : 'PAGO_PARCIAL';
 
+  // Calificación de comportamiento de pago vigente tras este cobro
+  const effectiveBehavior = await applyPaymentBehavior(dbClient, {
+    customerId: customer_id,
+    behavior: payment_behavior,
+    actor,
+    source,
+    notes: `Calificado al registrar un pago de S/ ${paymentAmount.toFixed(2)}`
+  });
+
   // Crear transacción
   const insertQuery = `
     INSERT INTO customer_credit_transactions (
       customer_id, transaction_type, origin, amount,
       previous_debt, new_debt, description, voucher_path,
       collected_by, collection_date, payment_method,
-      status, user_id_registration
-    ) VALUES ($1, 'ABONO', $2, $3, $4, $5, $6, $7, $8, NOW(), $9, 'active', $10)
+      status, user_id_registration, payment_behavior
+    ) VALUES ($1, 'ABONO', $2, $3, $4, $5, $6, $7, $8, NOW(), $9, 'active', $10, $11)
     RETURNING *
   `;
   const result = await dbClient.query(insertQuery, [
     customer_id, origin, paymentAmount, previousDebt, newDebt,
     description || `Pago ${origin === 'PAGO_TOTAL' ? 'total' : 'parcial'} de deuda`,
-    voucher_path, collected_by, payment_method, user_id
+    voucher_path, collected_by, payment_method, user_id, effectiveBehavior
   ]);
 
   // Actualizar pending_debt del cliente
@@ -532,13 +710,17 @@ const createAdjustment = async (data) => {
 // ============================================
 
 /**
- * Validar si cliente puede usar crédito
+ * Validar si cliente puede usar crédito.
+ * Es el punto único por el que pasan todos los pedidos a crédito (registro,
+ * portal del cliente, entrega y pago mixto). Un cliente en "Riesgo de
+ * cobranza" nunca puede comprar a crédito, aunque tenga límite configurado.
  */
 const validateCreditLimit = async (customerId, amount) => {
   const query = `
     SELECT
       c.credit_limit,
       c.pending_debt,
+      c.payment_behavior,
       (c.credit_limit - c.pending_debt) AS available_credit,
       u.full_name
     FROM customers c
@@ -555,6 +737,17 @@ const validateCreditLimit = async (customerId, amount) => {
   const creditLimit = parseFloat(customer.credit_limit);
   const currentDebt = parseFloat(customer.pending_debt);
   const availableCredit = creditLimit - currentDebt;
+
+  if (customer.payment_behavior === 'RIESGO') {
+    return {
+      allowed: false,
+      blocked_by_risk: true,
+      reason: 'Cliente en riesgo de cobranza: el pedido debe pagarse, no se permite crédito',
+      credit_limit: creditLimit,
+      current_debt: currentDebt,
+      available_credit: 0
+    };
+  }
 
   if (creditLimit === 0) {
     return {
@@ -643,6 +836,7 @@ const getMyAssignments = async (userId, filters = {}) => {
       cca.notes,
       c.pending_debt,
       c.credit_limit,
+      c.payment_behavior,
       c.address,
       c.reference,
       u.full_name AS customer_name,
@@ -663,7 +857,10 @@ const getMyAssignments = async (userId, filters = {}) => {
  * Completar asignación de cobro
  */
 const completeAssignment = async (assignmentId, data, userId) => {
-  const { amount, payment_method, voucher_path = null, notes = null, fise_dni = null, mixed_payment_details = null } = data;
+  const {
+    amount, payment_method, voucher_path = null, notes = null, fise_dni = null,
+    mixed_payment_details = null, payment_behavior, actor = { id: userId }
+  } = data;
 
   const client = await pool.connect();
 
@@ -689,18 +886,11 @@ const completeAssignment = async (assignmentId, data, userId) => {
     }
 
     // Verificar que el repartidor tenga caja abierta
-    const cashRegisterQuery = `
-      SELECT id FROM cash_registers
-      WHERE user_id = $1 AND register_status = 'ABIERTA' AND status = 'active'
-      LIMIT 1
-    `;
-    const cashRegisterResult = await client.query(cashRegisterQuery, [userId]);
-
-    if (cashRegisterResult.rows.length === 0) {
-      throw new Error('Debes tener una caja abierta para registrar cobros de crédito');
-    }
-
-    const cashRegisterId = cashRegisterResult.rows[0].id;
+    const cashRegisterId = await cashRegisterModel.requireOpenRegisterForCollection(
+      userId,
+      client,
+      'Tu caja está cerrada. Debes tener una caja abierta para registrar cobranzas.'
+    );
 
     // Construir descripción con detalles adicionales
     let description = `Cobro de crédito - Asignación #${assignmentId}`;
@@ -716,7 +906,9 @@ const completeAssignment = async (assignmentId, data, userId) => {
       voucher_path,
       description,
       collected_by: userId,
-      user_id: userId
+      user_id: userId,
+      payment_behavior,
+      actor
     }, client);
 
     // Registrar el cobro en la caja del repartidor
@@ -755,6 +947,7 @@ const completeAssignment = async (assignmentId, data, userId) => {
     ]);
 
     await client.query('COMMIT');
+    reevaluateCreditRisk(assignment.customer_id);
 
     return paymentResult;
 
@@ -778,7 +971,9 @@ const registerCollectionForDeliverer = async (data, registeredByUserId) => {
     voucher_path = null,
     description = null,
     deliverer_id,
-    mixed_payment_details = null
+    mixed_payment_details = null,
+    payment_behavior,
+    actor = { id: registeredByUserId }
   } = data;
 
   if (!deliverer_id) {
@@ -791,18 +986,10 @@ const registerCollectionForDeliverer = async (data, registeredByUserId) => {
     await client.query('BEGIN');
 
     // Verificar que el repartidor tenga caja abierta
-    const cashRegisterQuery = `
-      SELECT id FROM cash_registers
-      WHERE user_id = $1 AND register_status = 'ABIERTA' AND status = 'active'
-      LIMIT 1
-    `;
-    const cashRegisterResult = await client.query(cashRegisterQuery, [deliverer_id]);
-
-    if (cashRegisterResult.rows.length === 0) {
-      throw new Error('El repartidor seleccionado no tiene caja abierta');
-    }
-
-    const cashRegisterId = cashRegisterResult.rows[0].id;
+    const cashRegisterId = await cashRegisterModel.requireOpenRegisterForCollection(
+      deliverer_id,
+      client
+    );
 
     // Registrar el pago
     const paymentResult = await createPayment({
@@ -812,7 +999,9 @@ const registerCollectionForDeliverer = async (data, registeredByUserId) => {
       voucher_path,
       description: description || 'Cobro registrado por Base',
       collected_by: deliverer_id,
-      user_id: registeredByUserId
+      user_id: registeredByUserId,
+      payment_behavior,
+      actor
     }, client);
 
     // Registrar el cobro en la caja del repartidor
@@ -837,6 +1026,7 @@ const registerCollectionForDeliverer = async (data, registeredByUserId) => {
     }
 
     await client.query('COMMIT');
+    reevaluateCreditRisk(customer_id);
 
     return paymentResult;
 
@@ -889,12 +1079,20 @@ const getAssignmentsByCustomer = async (customerId) => {
 // ============================================
 
 module.exports = {
+  // SQL compartido
+  OVERDUE_DEBT_JOIN,
+
   // Consultas
   getAll,
   getById,
   getByCustomer,
   getCustomersWithDebt,
   getSummary,
+
+  // Libro de créditos y comportamiento de pago
+  getLedgerTransactions,
+  getCustomerLedger,
+  applyPaymentBehavior,
 
   // Operaciones de cargo
   createCharge,

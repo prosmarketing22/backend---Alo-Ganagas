@@ -7,6 +7,7 @@
 const notificationModel = require('../models/notificationModel');
 const pool = require('../config/db');
 const socketService = require('./socketService');
+const customerServiceModel = require('../models/customerServiceModel');
 
 /**
  * Notificar cambio de estado de pedido
@@ -30,8 +31,14 @@ const notifyOrderStatus = async (order) => {
 
     switch (order.order_status) {
       case 'CONFIRMADO':
-        title = 'Pedido Confirmado';
-        message = `Tu pedido ${order.order_number} ha sido confirmado y está siendo preparado.`;
+        if (order.scheduled_at) {
+          title = 'Pedido Programado';
+          message = `Tu pedido ${order.order_number} quedó programado para el ` +
+            `${customerServiceModel.formatScheduledShort(order.scheduled_at)}. Te avisaremos cuando esté en camino.`;
+        } else {
+          title = 'Pedido Confirmado';
+          message = `Tu pedido ${order.order_number} ha sido confirmado y está siendo preparado.`;
+        }
         break;
       case 'EN_CAMINO':
         title = 'Pedido en Camino';
@@ -349,8 +356,14 @@ const notifyNewOrderToStaff = async (order, creatorUserId) => {
 
     if (staffUsers.length === 0) return;
 
-    const title = 'Nuevo Pedido';
-    const message = `Se ha creado el pedido ${order.order_number} - Cliente: ${customerName}`;
+    // Pedido programado por el cliente: indicar fecha/hora de entrega
+    const scheduledText = order.scheduled_at
+      ? customerServiceModel.formatScheduledShort(order.scheduled_at)
+      : null;
+    const title = scheduledText ? 'Nuevo Pedido Programado' : 'Nuevo Pedido';
+    const message = scheduledText
+      ? `Se ha programado el pedido ${order.order_number} para el ${scheduledText} - Cliente: ${customerName}`
+      : `Se ha creado el pedido ${order.order_number} - Cliente: ${customerName}`;
 
     // Crear notificacion y emitir alerta con sonido para cada usuario staff
     for (const staffUser of staffUsers) {
@@ -503,7 +516,73 @@ const notifyMaintenanceArrival = async (schedule) => {
   }
 };
 
+const MAINTENANCE_RESULT_LABELS = { OK: 'Todo OK', CON_DEFECTO: 'Con defectos', INOPERATIVO: 'Inoperativo' };
+
+/**
+ * Mantenimiento registrado por el técnico: sincroniza Gerencia y Base en tiempo real
+ * (notificación individual + evento 'maintenance_service_completed' para refrescar sus vistas)
+ * y avisa al cliente que su servicio quedó registrado.
+ * @param {Object} summary - Resumen devuelto por maintenanceTechModel.completeTechnicalService
+ */
+const notifyMaintenanceCompleted = async (summary) => {
+  try {
+    const { rows: techRows } = await pool.query('SELECT full_name FROM users WHERE id = $1', [summary.technician_id]);
+    const technicianName = techRows[0]?.full_name || 'El técnico';
+    const resultLabel = MAINTENANCE_RESULT_LABELS[summary.result] || summary.result;
+
+    const { rows: staff } = await pool.query(`
+      SELECT u.id FROM users u
+      JOIN roles r ON u.role_id = r.id
+      WHERE r.code IN ('GERENTE', 'BASE') AND u.status = 'active'
+    `);
+
+    const isInoperative = summary.result === 'INOPERATIVO';
+    const title = isInoperative ? 'Equipo inoperativo en mantenimiento' : 'Mantenimiento completado';
+    const extra = [
+      summary.equipment_out_of_service ? 'Equipo FUERA DE USO.' : null,
+      summary.follow_up_required ? 'Requiere seguimiento.' : null
+    ].filter(Boolean).join(' ');
+    const message = `${technicianName} registró el servicio ${summary.service_number} (${summary.type_name}) de ${summary.customer_name}: ${resultLabel}.${extra ? ` ${extra}` : ''}`;
+
+    for (const staffUser of staff) {
+      await create({
+        user_id: staffUser.id,
+        title,
+        message,
+        notification_type: 'MANTENIMIENTO',
+        reference_id: summary.service_id,
+        reference_type: 'maintenance_service',
+        is_urgent: false
+      }, summary.technician_id);
+    }
+    socketService.emitToUsers(staff.map((s) => s.id), 'maintenance_service_completed', {
+      service_id: summary.service_id,
+      service_number: summary.service_number,
+      customer_id: summary.customer_id,
+      result: summary.result,
+      follow_up_required: summary.follow_up_required
+    });
+
+    if (summary.customer_user_id) {
+      const nextVisit = summary.next_maintenance_date
+        ? ` Próxima visita: ${summary.next_maintenance_date.split('-').reverse().join('/')}.`
+        : '';
+      await create({
+        user_id: summary.customer_user_id,
+        title: 'Mantenimiento registrado',
+        message: `Tu servicio de mantenimiento ${summary.service_number} fue registrado por ${technicianName}.${nextVisit}`,
+        notification_type: 'MANTENIMIENTO',
+        reference_id: summary.service_id,
+        reference_type: 'maintenance_service'
+      }, summary.technician_id);
+    }
+  } catch (error) {
+    console.error('Error en notifyMaintenanceCompleted:', error);
+  }
+};
+
 module.exports = {
+  notifyMaintenanceCompleted,
   notifyOrderStatus,
   notifyGanagasMovement,
   notifyMaintenanceAvailable,

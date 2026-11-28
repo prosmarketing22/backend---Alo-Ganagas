@@ -12,6 +12,7 @@ const getPendingOrders = async () => {
       o.total,
       o.payment_method,
       o.order_datetime,
+      o.scheduled_at,
       c.id as customer_id,
       u.full_name as customer_name,
       u.phone as customer_phone,
@@ -159,6 +160,7 @@ const getBaseDashboard = async () => {
       o.total,
       o.delivery_address,
       o.order_datetime,
+      o.scheduled_at,
       u.full_name as customer_name,
       d.full_name as deliverer_name
     FROM orders o

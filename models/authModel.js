@@ -1,4 +1,5 @@
 const pool = require('../config/db');
+const customerHistoryModel = require('./customerHistoryModel');
 
 /**
  * Configuración de seguridad para bloqueo de cuentas
@@ -214,8 +215,8 @@ const registerCustomer = async (userData, customerData) => {
       INSERT INTO customers (
         user_id, dni, customer_type, address, district, reference,
         latitude, longitude, loyalty_level, credit_limit, referrer_id,
-        referral_code, status
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'BRONCE', 0, $9, $10, 'active')
+        referral_code, status, registration_role, date_time_registration
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'BRONCE', 0, $9, $10, 'active', 'CLIENTE', NOW())
       RETURNING id
     `;
     const customerResult = await client.query(customerQuery, [
@@ -241,6 +242,14 @@ const registerCustomer = async (userData, customerData) => {
       'UPDATE customers SET referral_code = $1 WHERE id = $2',
       [referralCode, newCustomerId]
     );
+
+    // Historial: auto-registro del cliente desde la app
+    await customerHistoryModel.log(client, {
+      customerId: newCustomerId,
+      action: customerHistoryModel.ACTIONS.CREACION,
+      actor: { id: null, role_code: 'CLIENTE' },
+      source: customerHistoryModel.SOURCES.PORTAL
+    });
 
     // Si tiene referidor, incrementar contador
     if (customerData.referrer_id) {

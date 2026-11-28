@@ -51,6 +51,21 @@ const customerCreditRoutes = require('./routes/customerCreditRoutes');
 const profitReportRoutes = require('./routes/profitReportRoutes');
 const legalRoutes = require('./routes/legalRoutes');
 const legalModel = require('./models/legalModel');
+const customerServiceRoutes = require('./routes/customerServiceRoutes');
+const customerServiceModel = require('./models/customerServiceModel');
+const customerProfileSchema = require('./models/customerProfileSchema');
+const reportRoutes = require('./routes/reportRoutes');
+const purchaseRoutes = require('./routes/purchaseRoutes');
+const purchaseSchema = require('./models/purchaseSchema');
+const creditRiskRoutes = require('./routes/creditRiskRoutes');
+const creditRiskModel = require('./models/creditRiskModel');
+const profitReportSchema = require('./models/profitReportSchema');
+const specialPriceAdjustmentRoutes = require('./routes/specialPriceAdjustmentRoutes');
+const specialPriceAdjustmentModel = require('./models/specialPriceAdjustmentModel');
+const creditRiskScheduler = require('./services/creditRiskScheduler');
+const maintenanceTechSchema = require('./models/maintenanceTechSchema');
+const collectionOperationSchema = require('./models/collectionOperationSchema');
+const collectionRoutes = require('./routes/collectionRoutes');
 
 const app = express();
 const server = http.createServer(app);
@@ -227,6 +242,24 @@ app.use('/api/profit-reports', profitReportRoutes);
 // Legal (Politica de Privacidad y Terminos - lectura publica, edicion GERENTE)
 app.use('/api/legal', legalRoutes);
 
+// Horario de atencion y canales de contacto (lectura publica, edicion GERENTE)
+app.use('/api/customer-service', customerServiceRoutes);
+
+// Reportes de clientes, cobranza, billetera, ventas (Solo GERENTE)
+app.use('/api/reports', reportRoutes);
+
+// Compras a proveedores y cuentas por pagar (solo GERENTE)
+app.use('/api/purchases', purchaseRoutes);
+
+// Reglas de riesgo de cobranza (solo GERENTE)
+app.use('/api/credit-risk', creditRiskRoutes);
+
+// Ajuste masivo de precios especiales con historial y reversión (solo GERENTE)
+app.use('/api/special-price-adjustments', specialPriceAdjustmentRoutes);
+
+// Cobro y devolución unificados (repartidor) + reporte para Gerencia y Base
+app.use('/api/collections', collectionRoutes);
+
 // ========================================
 // RUTA DE PRUEBA
 // ========================================
@@ -305,7 +338,89 @@ const ensureLegalDocuments = async () => {
 };
 ensureLegalDocuments();
 
-server.listen(PORT, () => {
+// Migración automática: horario de atención + columna orders.scheduled_at.
+// El servidor espera a que termine (las consultas de pedidos leen scheduled_at);
+// si falla se registra el error y el servidor arranca igual.
+const ensureCustomerServiceSchema = async () => {
+  try {
+    await customerServiceModel.ensureSchema();
+  } catch (err) {
+    console.error('Error en migración customer_service_settings / orders.scheduled_at:', err.message);
+  }
+};
+
+// Migración automática: perfil comercial del cliente (registro, crédito,
+// comportamiento de pago), historial de modificaciones y vencimiento por crédito.
+// El servidor espera a que termine (el listado de clientes lee estas columnas).
+const ensureCustomerProfileSchema = async () => {
+  try {
+    await customerProfileSchema.ensureSchema();
+  } catch (err) {
+    console.error('Error en migración del perfil comercial de clientes:', err.message);
+  }
+};
+
+// Migración automática: compras a proveedores, cuentas por pagar y vínculo con
+// inventory_movements (purchase_id, empties_given). El servidor espera a que termine
+// porque el registro de movimientos de inventario ya escribe esas columnas.
+const ensurePurchaseSchema = async () => {
+  try {
+    await purchaseSchema.ensureSchema();
+  } catch (err) {
+    console.error('Error en migración de compras a proveedores (purchases):', err.message);
+  }
+};
+
+// Migración automática: reglas de riesgo de cobranza y seguimiento del riesgo
+// en customers (risk_*). Va después del perfil comercial (usa payment_behavior
+// y customer_audit_log).
+const ensureCreditRiskSchema = async () => {
+  try {
+    await creditRiskModel.ensureSchema();
+  } catch (err) {
+    console.error('Error en migración de riesgo de cobranza:', err.message);
+  }
+};
+
+ensureCustomerServiceSchema()
+  .then(ensureCustomerProfileSchema)
+  .then(ensurePurchaseSchema)
+  .then(ensureCreditRiskSchema)
+  // Reporte de utilidad: tipo de costo de las categorías de gasto y origen de los
+  // ajustes manuales de la billetera Ganagas (el reporte y los ajustes los leen / escriben)
+  .then(async () => {
+    try {
+      await profitReportSchema.ensureSchema();
+    } catch (err) {
+      console.error('Error en migración del reporte de utilidad:', err.message);
+    }
+  })
+  .then(async () => {
+    try {
+      await specialPriceAdjustmentModel.ensureSchema();
+    } catch (err) {
+      console.error('Error en migración de ajustes masivos de precios especiales:', err.message);
+    }
+  })
+  // Registro técnico de mantenimiento: tipos de servicio + checklist, catálogos, equipos del
+  // cliente, repuestos usados y columnas nuevas del servicio (el formulario del repartidor las lee).
+  .then(async () => {
+    try {
+      await maintenanceTechSchema.ensureSchema();
+    } catch (err) {
+      console.error('Error en migración del registro técnico de mantenimiento:', err.message);
+    }
+  })
+  // Cobro y devolución unificados del repartidor: encabezado de operación y vínculo con los
+  // movimientos de dinero y envases (las devoluciones ya escriben collection_operation_id).
+  .then(async () => {
+    try {
+      await collectionOperationSchema.ensureSchema();
+    } catch (err) {
+      console.error('Error en migración de cobro y devolución unificados:', err.message);
+    }
+  })
+  .then(() => server.listen(PORT, () => {
   const { dbInfo, isLocalDb, isDockerNetwork } = pool;
   const env = isProduction
     ? (isDockerNetwork ? 'PRODUCCION (Docker/OVH)' : 'PRODUCCION (Railway)')
@@ -332,8 +447,11 @@ server.listen(PORT, () => {
   // Iniciar scheduler de bonos de cumpleanos
   birthdayScheduler.start();
 
+  // Reevaluación periódica del riesgo de cobranza
+  creditRiskScheduler.start();
+
   // Iniciar worker de reintentos de notificaciones FCM fallidas
   notificationRetryWorker.start().catch((err) => {
     console.error('[notification-retry-worker] No se pudo iniciar:', err.message);
   });
-});
+}));

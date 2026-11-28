@@ -1,5 +1,7 @@
 const customerCreditModel = require('../models/customerCreditModel');
+const customerHistoryModel = require('../models/customerHistoryModel');
 const cashRegisterModel = require('../models/cashRegisterModel');
+const creditRiskService = require('../services/creditRiskService');
 const pool = require('../config/db');
 const path = require('path');
 const s3Service = require('../services/s3Service');
@@ -102,11 +104,14 @@ const getSummary = async (req, res) => {
 
 /**
  * Registrar pago/abono de deuda
- * Si collected_by apunta a un repartidor con caja abierta, registra el ingreso en su caja
+ * Exige que el cobrador (collected_by) tenga caja abierta y registra el ingreso en ella
  */
 const registerPayment = async (req, res) => {
   try {
-    const { customer_id, amount, payment_method, description, collected_by, mixed_payment_details } = req.body;
+    const {
+      customer_id, amount, payment_method, description, collected_by,
+      mixed_payment_details, payment_behavior
+    } = req.body;
     const userId = req.user?.id;
 
     // Validaciones
@@ -144,72 +149,18 @@ const registerPayment = async (req, res) => {
         : mixed_payment_details;
     }
 
-    // Verificar si el cobrador tiene caja abierta
-    let cashRegisterId = null;
-    if (collectedByUserId) {
-      const cashRegisterQuery = `
-        SELECT id FROM cash_registers
-        WHERE user_id = $1 AND register_status = 'ABIERTA' AND status = 'active'
-        LIMIT 1
-      `;
-      const cashRegisterResult = await pool.query(cashRegisterQuery, [collectedByUserId]);
-      if (cashRegisterResult.rows.length > 0) {
-        cashRegisterId = cashRegisterResult.rows[0].id;
-      }
-    }
+    // Pago, calificación e ingreso en caja: todo o nada
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
 
-    // Si hay caja abierta, usar transacción para asegurar consistencia
-    if (cashRegisterId) {
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
+      // Misma regla que las ventas: no se registran cobranzas a nombre de un
+      // repartidor con la caja cerrada
+      const cashRegisterId = await cashRegisterModel.requireOpenRegisterForCollection(
+        collectedByUserId,
+        client
+      );
 
-        const result = await customerCreditModel.createPayment({
-          customer_id,
-          amount: parseFloat(amount),
-          payment_method,
-          voucher_path: voucherPath,
-          description,
-          collected_by: collectedByUserId,
-          user_id: userId
-        }, client);
-
-        // Registrar ingreso en la caja del repartidor
-        if (payment_method === 'MIXTO' && parsedMixedDetails && Array.isArray(parsedMixedDetails)) {
-          for (const payment of parsedMixedDetails) {
-            if (parseFloat(payment.amount) > 0) {
-              await cashRegisterModel.registerCreditCollection(
-                cashRegisterId,
-                payment.method,
-                parseFloat(payment.amount),
-                client
-              );
-            }
-          }
-        } else {
-          await cashRegisterModel.registerCreditCollection(
-            cashRegisterId,
-            payment_method,
-            parseFloat(amount),
-            client
-          );
-        }
-
-        await client.query('COMMIT');
-
-        res.json({
-          success: true,
-          message: 'Pago registrado exitosamente',
-          data: result
-        });
-      } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-      } finally {
-        client.release();
-      }
-    } else {
-      // Sin caja abierta, solo registrar el pago
       const result = await customerCreditModel.createPayment({
         customer_id,
         amount: parseFloat(amount),
@@ -217,18 +168,52 @@ const registerPayment = async (req, res) => {
         voucher_path: voucherPath,
         description,
         collected_by: collectedByUserId,
-        user_id: userId
-      });
+        user_id: userId,
+        payment_behavior,
+        actor: req.user,
+        source: customerHistoryModel.SOURCES.COBRO
+      }, client);
+
+      // Registrar ingreso en la caja del cobrador
+      if (payment_method === 'MIXTO' && parsedMixedDetails && Array.isArray(parsedMixedDetails)) {
+        for (const payment of parsedMixedDetails) {
+          if (parseFloat(payment.amount) > 0) {
+            await cashRegisterModel.registerCreditCollection(
+              cashRegisterId,
+              payment.method,
+              parseFloat(payment.amount),
+              client
+            );
+          }
+        }
+      } else {
+        await cashRegisterModel.registerCreditCollection(
+          cashRegisterId,
+          payment_method,
+          parseFloat(amount),
+          client
+        );
+      }
+
+      await client.query('COMMIT');
+
+      // El pago puede cumplir las condiciones para salir del riesgo de cobranza
+      creditRiskService.reevaluateCustomer(customer_id);
 
       res.json({
         success: true,
         message: 'Pago registrado exitosamente',
         data: result
       });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
     }
   } catch (error) {
     console.error('Error en registerPayment:', error);
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error.status || 500).json({ success: false, message: error.message });
   }
 };
 
@@ -338,7 +323,7 @@ const getMyAssignments = async (req, res) => {
 const completeAssignment = async (req, res) => {
   try {
     const { id } = req.params;
-    const { amount, payment_method, notes, fise_dni, mixed_payment_details } = req.body;
+    const { amount, payment_method, notes, fise_dni, mixed_payment_details, payment_behavior } = req.body;
     const userId = req.user?.id;
 
     // Validaciones
@@ -390,7 +375,9 @@ const completeAssignment = async (req, res) => {
         voucher_path: voucherPath,
         notes,
         fise_dni: fise_dni || null,
-        mixed_payment_details: parsedMixedDetails
+        mixed_payment_details: parsedMixedDetails,
+        payment_behavior,
+        actor: req.user
       },
       userId
     );
@@ -402,7 +389,7 @@ const completeAssignment = async (req, res) => {
     });
   } catch (error) {
     console.error('Error en completeAssignment:', error);
-    res.status(400).json({ success: false, message: error.message });
+    res.status(error.status || 400).json({ success: false, message: error.message });
   }
 };
 
@@ -450,7 +437,10 @@ const getAssignmentsByCustomer = async (req, res) => {
  */
 const registerCollectionForDeliverer = async (req, res) => {
   try {
-    const { customer_id, amount, payment_method, deliverer_id, description, mixed_payment_details } = req.body;
+    const {
+      customer_id, amount, payment_method, deliverer_id, description,
+      mixed_payment_details, payment_behavior
+    } = req.body;
     const userId = req.user?.id;
 
     // Validaciones
@@ -496,7 +486,9 @@ const registerCollectionForDeliverer = async (req, res) => {
       voucher_path: voucherPath,
       description,
       deliverer_id,
-      mixed_payment_details: parsedMixedDetails
+      mixed_payment_details: parsedMixedDetails,
+      payment_behavior,
+      actor: req.user
     }, userId);
 
     res.json({
@@ -506,7 +498,7 @@ const registerCollectionForDeliverer = async (req, res) => {
     });
   } catch (error) {
     console.error('Error en registerCollectionForDeliverer:', error);
-    res.status(400).json({ success: false, message: error.message });
+    res.status(error.status || 400).json({ success: false, message: error.message });
   }
 };
 

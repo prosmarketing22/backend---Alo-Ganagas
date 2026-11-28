@@ -8,6 +8,13 @@ const pool = require('../config/db');
 // Métodos de pago válidos
 const PAYMENT_METHODS = ['EFECTIVO', 'YAPE', 'PLIN', 'FISE', 'TRANSFERENCIA', 'CREDITO', 'MIXTO'];
 
+// Métodos que se pueden asignar como saldo inicial de una caja.
+// MIXTO y CREDITO no son dinero en la caja: un cobro mixto se reparte en sus
+// métodos reales (efectivo, yape...) y el crédito no suma a caja, así que un
+// saldo en ellos nunca recibe ingresos ni se puede gastar.
+const NON_ASSIGNABLE_METHODS = ['MIXTO', 'CREDITO'];
+const OPENING_PAYMENT_METHODS = PAYMENT_METHODS.filter(m => !NON_ASSIGNABLE_METHODS.includes(m));
+
 /**
  * Obtener caja activa o pendiente de accion de un usuario
  * Incluye: ABIERTA (para operar) y OBSERVADA (para justificar)
@@ -117,6 +124,36 @@ const hasOpenRegister = async (userId) => {
 };
 
 /**
+ * Exigir caja abierta para registrar una cobranza a nombre de un usuario.
+ * Misma regla que las ventas: ningún movimiento puede asociarse a una caja cerrada.
+ * @param {number} userId - Usuario a cuyo nombre se registra el cobro
+ * @param {Object} client - Cliente de la transacción en curso
+ * @param {string} [message] - Mensaje de error personalizado
+ * @returns {Promise<number>} ID de la caja abierta
+ */
+const requireOpenRegisterForCollection = async (userId, client, message = null) => {
+  const result = await client.query(`
+    SELECT id FROM cash_registers
+    WHERE user_id = $1 AND register_status = 'ABIERTA' AND status = 'active'
+    LIMIT 1
+  `, [userId]);
+
+  if (result.rows.length > 0) {
+    return result.rows[0].id;
+  }
+
+  let errorMessage = message;
+  if (!errorMessage) {
+    const userResult = await client.query('SELECT full_name FROM users WHERE id = $1', [userId]);
+    const name = userResult.rows[0]?.full_name || 'El repartidor';
+    errorMessage = `${name} tiene la caja cerrada. Debe tener una caja abierta para registrar cobranzas a su nombre.`;
+  }
+  const error = new Error(errorMessage);
+  error.status = 400;
+  throw error;
+};
+
+/**
  * Abrir nueva caja
  * @param {Object} data - Datos de apertura
  * @param {number} userId - Usuario que abre la caja
@@ -164,7 +201,10 @@ const openRegister = async (data, userId) => {
     // Crear balances iniciales por método de pago
     let totalOpening = 0;
     for (const balance of opening_balances) {
-      if (!PAYMENT_METHODS.includes(balance.payment_method)) {
+      if (NON_ASSIGNABLE_METHODS.includes(balance.payment_method)) {
+        throw new Error(`El método ${balance.payment_method} no se puede asignar como saldo inicial de la caja`);
+      }
+      if (!OPENING_PAYMENT_METHODS.includes(balance.payment_method)) {
         throw new Error(`Método de pago inválido: ${balance.payment_method}`);
       }
 
@@ -748,7 +788,11 @@ const getHistoryByUserId = async (userId, limit = 10) => {
 };
 
 /**
- * Obtener resumen de cajas pendientes de aprobación
+ * Obtener cajas pendientes de aprobación.
+ * Toda caja cerrada espera la aprobación de Gerencia/Base, cuadre o no:
+ *  - CERRADA              se cerró sin diferencia (cuadrada)
+ *  - PENDIENTE_APROBACION se cerró con diferencia, o el repartidor ya justificó una observación
+ * Las OBSERVADA no van aquí: esperan la justificación del repartidor.
  */
 const getPendingApproval = async () => {
   const query = `
@@ -761,8 +805,7 @@ const getPendingApproval = async () => {
     JOIN users u ON cr.user_id = u.id
     WHERE cr.register_status IN ('PENDIENTE_APROBACION', 'CERRADA')
       AND cr.status = 'active'
-      AND ABS(cr.total_difference) >= 0.01
-    ORDER BY cr.close_time ASC
+    ORDER BY cr.close_time ASC NULLS LAST, cr.id ASC
   `;
   const result = await pool.query(query);
   return result.rows;
@@ -854,6 +897,7 @@ const deleteExpense = async (expenseId, userId) => {
 module.exports = {
   getActiveByUserId,
   hasOpenRegister,
+  requireOpenRegisterForCollection,
   openRegister,
   getById,
   registerSale,
@@ -868,5 +912,6 @@ module.exports = {
   getPendingApproval,
   getOrdersByCashRegister,
   deleteExpense,
-  PAYMENT_METHODS
+  PAYMENT_METHODS,
+  OPENING_PAYMENT_METHODS
 };

@@ -15,6 +15,9 @@ router.get('/', osinergminController.getAll);
 // Obtener documento por ID
 router.get('/:id', osinergminController.getById);
 
+// Ver (inline) o descargar (?download=1) el archivo, publicado u oculto
+router.get('/:id/file', osinergminController.getFile);
+
 // Subir nuevo documento
 router.post('/', uploadOsinergmin.single('file'), osinergminController.create);
 

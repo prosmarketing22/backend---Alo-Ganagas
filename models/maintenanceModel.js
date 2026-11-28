@@ -717,12 +717,12 @@ const getAvailableTechnicians = async () => {
         SELECT COUNT(*) FROM maintenance_schedules ms
         WHERE ms.technician_id = u.id
           AND ms.scheduled_date = CURRENT_DATE
-          AND ms.status NOT IN ('COMPLETADA', 'CANCELADA')
+          AND ms.status NOT IN ('COMPLETADA', 'COMPLETADO', 'CANCELADA', 'CANCELADO')
       ) as pending_today
     FROM users u
     JOIN roles r ON u.role_id = r.id
     WHERE u.status = 'active'
-      AND r.name IN ('REPARTIDOR', 'TECNICO')
+      AND UPPER(r.code) IN ('REPARTIDOR', 'TECNICO')
     ORDER BY pending_today ASC, u.full_name ASC
   `;
   const result = await pool.query(query);

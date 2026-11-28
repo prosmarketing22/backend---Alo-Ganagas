@@ -1,6 +1,7 @@
 const osinergminModel = require('../models/osinergminModel');
 const path = require('path');
 const s3Service = require('../services/s3Service');
+const { streamOsinergminFile } = require('../utils/osinergminFiles');
 
 /**
  * Obtener todos los documentos OSINERGMIN (con paginación y búsqueda)
@@ -42,6 +43,24 @@ const getById = async (req, res) => {
   } catch (error) {
     console.error('Error en getById OSINERGMIN:', error);
     res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+/**
+ * Ver (inline) o descargar (?download=1) el archivo de un documento.
+ * Gerencia ve también los documentos ocultos (no publicados).
+ */
+const getFile = async (req, res) => {
+  try {
+    const document = await osinergminModel.getById(req.params.id);
+    if (!document) {
+      return res.status(404).json({ success: false, message: 'Documento no encontrado' });
+    }
+    const disposition = req.query.download === '1' ? 'attachment' : 'inline';
+    await streamOsinergminFile(res, document, disposition);
+  } catch (error) {
+    console.error('Error en getFile OSINERGMIN:', error);
+    if (!res.headersSent) res.status(500).json({ success: false, error: 'Error al obtener el archivo' });
   }
 };
 
@@ -367,6 +386,7 @@ const updateOrder = async (req, res) => {
 module.exports = {
   getAll,
   getById,
+  getFile,
   create,
   update,
   updateFile,

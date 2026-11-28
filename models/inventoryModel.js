@@ -28,6 +28,7 @@ const getAll = async (filters = {}) => {
       im.previous_stock, im.new_stock, im.supplier_id, im.order_id,
       im.reason, im.reference_document, im.status,
       im.user_id_register, im.date_time_register,
+      im.empties_given, im.purchase_id, pu.purchase_number,
       p.code AS product_code, p.name AS product_name, p.product_type,
       w.name AS warehouse_name,
       s.trade_name AS supplier_name,
@@ -36,6 +37,7 @@ const getAll = async (filters = {}) => {
     JOIN products p ON im.product_id = p.id
     LEFT JOIN warehouses w ON im.warehouse_id = w.id
     LEFT JOIN suppliers s ON im.supplier_id = s.id
+    LEFT JOIN purchases pu ON im.purchase_id = pu.id
     LEFT JOIN users reg_user ON im.user_id_register = reg_user.id
     WHERE im.status != 0
       AND p.status <> 'deleted'
@@ -58,9 +60,12 @@ const getAll = async (filters = {}) => {
     if (movement_type === 'VENTA') {
       // Ventas: salidas que tienen un pedido asociado
       query += ` AND im.movement_type = 'SALIDA' AND im.order_id IS NOT NULL`;
+    } else if (movement_type === 'COMPRA') {
+      // Compras a proveedores (módulo de compras) y sus anulaciones
+      query += ` AND im.purchase_id IS NOT NULL`;
     } else if (movement_type === 'SALIDA') {
-      // Salidas manuales: salidas sin pedido asociado
-      query += ` AND im.movement_type = 'SALIDA' AND im.order_id IS NULL`;
+      // Salidas manuales: salidas sin pedido ni compra asociada
+      query += ` AND im.movement_type = 'SALIDA' AND im.order_id IS NULL AND im.purchase_id IS NULL`;
     } else {
       // Otros tipos: ENTRADA, AJUSTE, TRANSFERENCIA
       query += ` AND im.movement_type = $${paramIndex++}`;
@@ -123,6 +128,7 @@ const getById = async (id) => {
       im.previous_stock, im.new_stock, im.supplier_id, im.order_id,
       im.reason, im.reference_document, im.status,
       im.user_id_register, im.date_time_register,
+      im.empties_given, im.purchase_id, pu.purchase_number,
       p.code AS product_code, p.name AS product_name, p.product_type,
       w.name AS warehouse_name,
       s.trade_name AS supplier_name,
@@ -131,6 +137,7 @@ const getById = async (id) => {
     JOIN products p ON im.product_id = p.id
     LEFT JOIN warehouses w ON im.warehouse_id = w.id
     LEFT JOIN suppliers s ON im.supplier_id = s.id
+    LEFT JOIN purchases pu ON im.purchase_id = pu.id
     LEFT JOIN users reg_user ON im.user_id_register = reg_user.id
     WHERE im.id = $1
       AND p.status <> 'deleted'
@@ -845,6 +852,176 @@ const getStockForReconciliation = async (warehouseId) => {
 };
 
 /**
+ * Control de balones de gas (dashboard "Cuadre de Inventario").
+ *
+ * - Llenos por marca y tipo (NORMAL/PREMIUM) y vacíos en almacén: respetan el
+ *   almacén elegido (warehouseId = null → todos los almacenes activos).
+ * - "control": siempre de toda la empresa. Total de balones PROPIOS en control =
+ *     llenos + vacíos en almacén + clientes nos deben + proveedores nos deben
+ *     − debemos a proveedores − debemos a clientes
+ *   Los préstamos "DEBEMOS" suman al stock de vacíos al registrarse (son balones
+ *   de terceros que están físicamente con nosotros), por eso se restan: no son
+ *   patrimonio de Aló Ganagas.
+ * - suppliers: detalle por proveedor de lo que nos deben / les debemos (solo balones).
+ */
+const getCylinderControl = async (warehouseId = null) => {
+  const toNum = (v) => Number(v) || 0;
+
+  // Se parte del catálogo de marcas: toda marca activa de tipo BALON_GAS tiene
+  // su tarjeta aunque aún no tenga productos/stock. También se incluyen marcas
+  // de otro tipo/estado que tengan productos de gas activos, para que la suma
+  // por marca siempre cuadre con el total de llenos.
+  const fullResult = await pool.query(`
+    SELECT
+      b.id AS brand_id,
+      b.name AS brand_name,
+      pws.warehouse_id,
+      CASE WHEN p.balloon_type = 'PREMIUM' THEN 'PREMIUM' ELSE 'NORMAL' END AS balloon_type,
+      COALESCE(SUM(pws.available_stock), 0) AS quantity
+    FROM brands b
+    LEFT JOIN products p
+      ON p.brand_id = b.id
+      AND p.product_type = 'BALON_GAS'
+      AND p.status = 'active'
+    LEFT JOIN product_warehouse_stock pws
+      ON pws.product_id = p.id
+      AND pws.warehouse_id IN (SELECT id FROM warehouses WHERE status = 'active')
+    WHERE (b.status = 'active' AND b.product_type = 'BALON_GAS')
+       OR p.id IS NOT NULL
+    GROUP BY b.id, b.name, pws.warehouse_id, 4
+  `);
+
+  const emptyResult = await pool.query(`
+    SELECT ecs.warehouse_id, ecs.empty_stock
+    FROM empty_container_stock ecs
+    JOIN warehouses w ON w.id = ecs.warehouse_id
+    WHERE ecs.container_type = 'BALON_GAS' AND w.status = 'active'
+  `);
+
+  const customerLoansResult = await pool.query(`
+    SELECT debt_type, COALESCE(SUM(quantity - quantity_returned), 0) AS pending
+    FROM customer_loans
+    WHERE container_type = 'BALON_GAS' AND status IN (1, 2)
+    GROUP BY debt_type
+  `);
+
+  const supplierLoansResult = await pool.query(`
+    SELECT
+      s.id AS supplier_id,
+      s.business_name AS supplier_name,
+      s.ruc AS supplier_ruc,
+      COALESCE(SUM(sl.quantity - sl.quantity_returned) FILTER (WHERE sl.debt_type = 'NOS_DEBEN'), 0) AS owes_us,
+      COALESCE(SUM(sl.quantity - sl.quantity_returned) FILTER (WHERE sl.debt_type = 'DEBEMOS'), 0) AS we_owe
+    FROM supplier_loans sl
+    JOIN suppliers s ON s.id = sl.supplier_id
+    WHERE sl.container_type = 'BALON_GAS' AND sl.status IN (1, 2)
+    GROUP BY s.id, s.business_name, s.ruc
+    HAVING SUM(sl.quantity - sl.quantity_returned) > 0
+  `);
+
+  let warehouse = null;
+  if (warehouseId) {
+    const whResult = await pool.query('SELECT id, name FROM warehouses WHERE id = $1', [warehouseId]);
+    warehouse = whResult.rows[0] || null;
+  }
+
+  // Llenos por marca (filtrados por almacén) + total global
+  const brandMap = new Map();
+  let globalFull = 0;
+  fullResult.rows.forEach(row => {
+    const qty = toNum(row.quantity);
+    if (row.warehouse_id !== null) globalFull += qty;
+
+    if (!brandMap.has(row.brand_id)) {
+      brandMap.set(row.brand_id, {
+        brand_id: row.brand_id,
+        brand_name: row.brand_name,
+        normal: 0,
+        premium: 0,
+        total: 0
+      });
+    }
+    const inScope = row.warehouse_id !== null &&
+      (!warehouseId || Number(row.warehouse_id) === Number(warehouseId));
+    if (!inScope) return;
+
+    const brand = brandMap.get(row.brand_id);
+    if (row.balloon_type === 'PREMIUM') brand.premium += qty;
+    else brand.normal += qty;
+    brand.total += qty;
+  });
+
+  const byBrand = [...brandMap.values()].sort(
+    (a, b) => b.total - a.total || a.brand_name.localeCompare(b.brand_name, 'es')
+  );
+  const full = byBrand.reduce(
+    (acc, b) => ({
+      normal: acc.normal + b.normal,
+      premium: acc.premium + b.premium,
+      total: acc.total + b.total
+    }),
+    { normal: 0, premium: 0, total: 0 }
+  );
+
+  // Vacíos en almacén (filtrados) + total global
+  let emptyInScope = 0;
+  let globalEmpty = 0;
+  emptyResult.rows.forEach(row => {
+    const qty = toNum(row.empty_stock);
+    globalEmpty += qty;
+    if (!warehouseId || Number(row.warehouse_id) === Number(warehouseId)) emptyInScope += qty;
+  });
+
+  const customerPending = { NOS_DEBEN: 0, DEBEMOS: 0 };
+  customerLoansResult.rows.forEach(row => {
+    customerPending[row.debt_type] = toNum(row.pending);
+  });
+
+  const suppliers = supplierLoansResult.rows
+    .map(row => {
+      const owesUs = toNum(row.owes_us);
+      const weOwe = toNum(row.we_owe);
+      return {
+        supplier_id: row.supplier_id,
+        supplier_name: row.supplier_name,
+        supplier_ruc: row.supplier_ruc,
+        owes_us: owesUs,
+        we_owe: weOwe,
+        net: owesUs - weOwe
+      };
+    })
+    .sort((a, b) => Math.abs(b.net) - Math.abs(a.net) || a.supplier_name.localeCompare(b.supplier_name, 'es'));
+
+  const suppliersOweUs = suppliers.reduce((sum, s) => sum + s.owes_us, 0);
+  const weOweSuppliers = suppliers.reduce((sum, s) => sum + s.we_owe, 0);
+
+  const totalInControl =
+    globalFull +
+    globalEmpty +
+    customerPending.NOS_DEBEN +
+    suppliersOweUs -
+    weOweSuppliers -
+    customerPending.DEBEMOS;
+
+  return {
+    generated_at: new Date().toISOString(),
+    warehouse,
+    full: { by_brand: byBrand, ...full },
+    empty_in_warehouse: emptyInScope,
+    control: {
+      full_total: globalFull,
+      empty_in_warehouse: globalEmpty,
+      customers_owe_us: customerPending.NOS_DEBEN,
+      we_owe_customers: customerPending.DEBEMOS,
+      suppliers_owe_us: suppliersOweUs,
+      we_owe_suppliers: weOweSuppliers,
+      total_in_control: totalInControl
+    },
+    suppliers
+  };
+};
+
+/**
  * Guardar cuadre de inventario (aplica ajustes para las diferencias)
  */
 const saveReconciliation = async (data, userId) => {
@@ -1127,6 +1304,7 @@ module.exports = {
   previewAdjustment,
   createGenericEmptyExit,
   getStockForReconciliation,
+  getCylinderControl,
   saveReconciliation,
   getReconciliationHistory,
   updateProductCost,

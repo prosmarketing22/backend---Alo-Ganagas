@@ -43,7 +43,7 @@ const getById = async (req, res) => {
 const create = async (req, res) => {
   try {
     const userId = req.user?.id;
-    const { name, description, display_order } = req.body;
+    const { name, description, display_order, cost_type } = req.body;
 
     if (!name) {
       return res.status(400).json({ success: false, message: 'El nombre es requerido' });
@@ -52,7 +52,8 @@ const create = async (req, res) => {
     const category = await expenseCategoryModel.create({
       name,
       description,
-      display_order
+      display_order,
+      cost_type
     }, userId);
 
     res.status(201).json({

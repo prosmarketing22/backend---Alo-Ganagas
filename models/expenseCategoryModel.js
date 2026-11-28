@@ -2,8 +2,23 @@ const pool = require('../config/db');
 
 /**
  * MODELO DE CATEGORÍAS DE GASTOS
- * Configuración de categorías para gastos de caja
+ * Configuración de categorías para gastos de caja.
+ * cost_type clasifica el gasto en el reporte de utilidad:
+ *   VARIABLE  = costo variable asociado a la venta (p. ej. combustible del reparto)
+ *   OPERATIVO = gasto operativo general (mantenimiento, viáticos, etc.)
  */
+
+const COST_TYPES = ['VARIABLE', 'OPERATIVO'];
+
+/** Valida el tipo de costo (undefined = no se envió) */
+const normalizeCostType = (value) => {
+  if (value === undefined || value === null || value === '') return undefined;
+  const costType = String(value).toUpperCase();
+  if (!COST_TYPES.includes(costType)) {
+    throw new Error('Tipo de costo no válido (VARIABLE u OPERATIVO)');
+  }
+  return costType;
+};
 
 /**
  * Obtener todas las categorías activas
@@ -16,7 +31,7 @@ const getAll = async (includeInactive = false) => {
 
   const query = `
     SELECT
-      id, name, description, is_active, display_order,
+      id, name, description, is_active, display_order, cost_type,
       date_time_registration
     FROM expense_categories
     ${whereClause}
@@ -43,6 +58,7 @@ const getById = async (id) => {
  */
 const create = async (data, userId) => {
   const { name, description, display_order = 0 } = data;
+  const costType = normalizeCostType(data.cost_type) || 'OPERATIVO';
 
   // Verificar que no exista una categoría con el mismo nombre
   const existsQuery = `
@@ -57,11 +73,11 @@ const create = async (data, userId) => {
   const query = `
     INSERT INTO expense_categories (
       name, description, display_order, is_active,
-      status, user_id_registration
-    ) VALUES ($1, $2, $3, true, 'active', $4)
+      status, user_id_registration, cost_type
+    ) VALUES ($1, $2, $3, true, 'active', $4, $5)
     RETURNING *
   `;
-  const result = await pool.query(query, [name, description, display_order, userId]);
+  const result = await pool.query(query, [name, description, display_order, userId, costType]);
   return result.rows[0];
 };
 
@@ -70,6 +86,7 @@ const create = async (data, userId) => {
  */
 const update = async (id, data, userId) => {
   const { name, description, display_order, is_active } = data;
+  const costType = normalizeCostType(data.cost_type);
 
   // Verificar que existe
   const exists = await getById(id);
@@ -95,13 +112,14 @@ const update = async (id, data, userId) => {
         description = COALESCE($3, description),
         display_order = COALESCE($4, display_order),
         is_active = COALESCE($5, is_active),
+        cost_type = COALESCE($7, cost_type),
         user_id_modification = $6,
         date_time_modification = NOW()
     WHERE id = $1 AND status = 'active'
     RETURNING *
   `;
   const result = await pool.query(query, [
-    id, name, description, display_order, is_active, userId
+    id, name, description, display_order, is_active, userId, costType || null
   ]);
   return result.rows[0];
 };

@@ -115,13 +115,12 @@ const create = async (req, res) => {
       });
     }
 
-    const userId = req.user?.id || null;
     const specialPrice = await specialPriceModel.create({
       customer_id,
       product_id,
       price,
       special_points: special_points !== undefined ? special_points : null
-    }, userId);
+    }, req.user);
 
     res.status(201).json({
       success: true,
@@ -193,8 +192,7 @@ const update = async (req, res) => {
       }
     }
 
-    const userId = req.user?.id || null;
-    const specialPrice = await specialPriceModel.update(id, { price, special_points, status }, userId);
+    const specialPrice = await specialPriceModel.update(id, { price, special_points, status }, req.user);
 
     res.json({
       success: true,
@@ -234,8 +232,7 @@ const remove = async (req, res) => {
       });
     }
 
-    const userId = req.user?.id || null;
-    await specialPriceModel.remove(id, userId);
+    await specialPriceModel.remove(id, req.user);
 
     res.json({
       success: true,
@@ -313,8 +310,7 @@ const upsert = async (req, res) => {
       });
     }
 
-    const userId = req.user?.id || null;
-    const specialPrice = await specialPriceModel.upsert(customer_id, product_id, price, special_points, userId);
+    const specialPrice = await specialPriceModel.upsert(customer_id, product_id, price, special_points, req.user);
 
     res.json({
       success: true,

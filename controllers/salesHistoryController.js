@@ -1,23 +1,14 @@
 const salesHistoryModel = require('../models/salesHistoryModel');
 
 /**
- * Obtener historial de ventas con filtros
+ * Obtener historial de ventas con filtros (un registro por pedido con sus productos).
+ * Filtros: customer_id, product_ids (lista separada por comas), sale_type
+ * (COMPLETO | RECARGA | NORMAL), date_from, date_to (YYYY-MM-DD, hora Lima),
+ * order_status, payment_status (paid | pending), deliverer_id, search, page, limit.
  */
 const getHistory = async (req, res) => {
   try {
-    const filters = {
-      page: req.query.page,
-      limit: req.query.limit,
-      date_from: req.query.date_from,
-      date_to: req.query.date_to,
-      customer_id: req.query.customer_id,
-      deliverer_id: req.query.deliverer_id,
-      payment_method: req.query.payment_method,
-      order_status: req.query.order_status,
-      search: req.query.search
-    };
-
-    const result = await salesHistoryModel.getHistory(filters);
+    const result = await salesHistoryModel.getHistory(req.query);
     res.json({
       success: true,
       data: result.data,
@@ -28,6 +19,26 @@ const getHistory = async (req, res) => {
     res.status(500).json({
       success: false,
       error: 'Error al obtener historial de ventas'
+    });
+  }
+};
+
+/**
+ * Totales del historial (tarjetas) con los mismos filtros del listado
+ * y el resumen del cliente cuando se filtra por uno.
+ */
+const getStats = async (req, res) => {
+  try {
+    const stats = await salesHistoryModel.getStats(req.query);
+    res.json({
+      success: true,
+      data: stats
+    });
+  } catch (error) {
+    console.error('Error en getStats:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Error al obtener los totales del historial de ventas'
     });
   }
 };
@@ -91,16 +102,7 @@ const getDetailById = async (req, res) => {
  */
 const exportData = async (req, res) => {
   try {
-    const filters = {
-      date_from: req.query.date_from,
-      date_to: req.query.date_to,
-      customer_id: req.query.customer_id,
-      deliverer_id: req.query.deliverer_id,
-      payment_method: req.query.payment_method,
-      order_status: req.query.order_status
-    };
-
-    const data = await salesHistoryModel.getExportData(filters);
+    const data = await salesHistoryModel.getExportData(req.query);
     res.json({
       success: true,
       data: data,
@@ -117,6 +119,7 @@ const exportData = async (req, res) => {
 
 module.exports = {
   getHistory,
+  getStats,
   getSummary,
   getDetailById,
   exportData

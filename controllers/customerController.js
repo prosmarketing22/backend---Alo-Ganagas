@@ -1,20 +1,65 @@
 const customerModel = require('../models/customerModel');
+const {
+  isValidPaymentBehavior,
+  canEditPaymentBehavior,
+  DEFAULT_PAYMENT_BEHAVIOR,
+  MAX_CREDIT_DAYS
+} = require('../utils/customerConstants');
+
+const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Valida la información comercial y de pago enviada al crear/editar.
+ * @returns {string|null} mensaje de error
+ */
+const validateCommercialData = ({ payment_behavior, credit_limit, credit_days }) => {
+  if (payment_behavior !== undefined && !isValidPaymentBehavior(payment_behavior)) {
+    return 'Comportamiento de pago inválido. Valores permitidos: PUNTUAL, DEMORA, RIESGO';
+  }
+  if (credit_limit !== undefined && credit_limit !== '' && (Number.isNaN(parseFloat(credit_limit)) || parseFloat(credit_limit) < 0)) {
+    return 'El límite de crédito debe ser un monto mayor o igual a 0';
+  }
+  if (credit_days !== undefined && credit_days !== '') {
+    const days = Number(credit_days);
+    if (!Number.isInteger(days) || days < 0 || days > MAX_CREDIT_DAYS) {
+      return `Los días de crédito deben ser un número entero entre 0 y ${MAX_CREDIT_DAYS}`;
+    }
+  }
+  if ((parseFloat(credit_limit) || 0) > 0 && credit_days !== undefined && Number(credit_days) < 1) {
+    return 'Un cliente a crédito necesita al menos 1 día de crédito autorizado';
+  }
+  return null;
+};
 
 /**
  * Listar clientes con filtros y paginación
  */
 const getAll = async (req, res) => {
   try {
-    const { page, limit, customer_type, loyalty_level, status, search, has_debt, follow_up } = req.query;
+    const {
+      page, limit, sort, customer_type, loyalty_level, status, search, has_debt, follow_up,
+      payment_behavior, payment_condition, registered_by, date_from, date_to
+    } = req.query;
+
+    if ((date_from && !DATE_REGEX.test(date_from)) || (date_to && !DATE_REGEX.test(date_to))) {
+      return res.status(400).json({ success: false, error: 'Las fechas deben tener formato YYYY-MM-DD' });
+    }
+
     const result = await customerModel.getAll({
       page,
       limit,
+      sort,
       customer_type,
       loyalty_level,
       status,
       search,
       has_debt,
-      follow_up
+      follow_up,
+      payment_behavior: isValidPaymentBehavior(payment_behavior) ? payment_behavior : undefined,
+      payment_condition,
+      registered_by,
+      date_from,
+      date_to
     });
 
     res.json({
@@ -32,13 +77,45 @@ const getAll = async (req, res) => {
 };
 
 /**
+ * Indicadores del módulo: total, activos, inactivos y comportamiento de pago
+ */
+const getStats = async (req, res) => {
+  try {
+    const stats = await customerModel.getStats();
+    res.json({ success: true, data: stats });
+  } catch (error) {
+    console.error('Error en getStats customers:', error);
+    res.status(500).json({ success: false, error: 'Error al obtener los indicadores de clientes' });
+  }
+};
+
+/**
+ * Usuarios que registraron clientes y cuántos registró cada uno (filtro "Registrado por")
+ */
+const getRegistrars = async (req, res) => {
+  try {
+    const { date_from, date_to } = req.query;
+    if ((date_from && !DATE_REGEX.test(date_from)) || (date_to && !DATE_REGEX.test(date_to))) {
+      return res.status(400).json({ success: false, error: 'Las fechas deben tener formato YYYY-MM-DD' });
+    }
+    const registrars = await customerModel.getRegistrars({ date_from, date_to });
+    res.json({ success: true, data: registrars });
+  } catch (error) {
+    console.error('Error en getRegistrars customers:', error);
+    res.status(500).json({ success: false, error: 'Error al obtener los usuarios que registraron clientes' });
+  }
+};
+
+/**
  * Listar clientes activos (para selects)
  * @query with_credit_only - Si es 'true', solo retorna clientes con crédito habilitado
  */
 const list = async (req, res) => {
   try {
     const filters = {
-      with_credit_only: req.query.with_credit_only === 'true'
+      with_credit_only: req.query.with_credit_only === 'true',
+      // Historial de ventas: también permite consultar clientes dados de baja
+      include_inactive: req.query.include_inactive === 'true'
     };
     const customers = await customerModel.getList(filters);
     res.json({
@@ -104,6 +181,8 @@ const create = async (req, res) => {
       longitude,
       loyalty_level,
       credit_limit,
+      credit_days,
+      payment_behavior,
       referrer_id
     } = req.body;
 
@@ -152,6 +231,19 @@ const create = async (req, res) => {
       });
     }
 
+    const commercialError = validateCommercialData({ payment_behavior, credit_limit, credit_days });
+    if (commercialError) {
+      return res.status(400).json({ success: false, error: commercialError });
+    }
+
+    // Base registra clientes, pero la calificación de pago solo la define Gerencia
+    if (payment_behavior && payment_behavior !== DEFAULT_PAYMENT_BEHAVIOR && !canEditPaymentBehavior(req.user?.role_code)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Solo Gerencia puede asignar el comportamiento de pago'
+      });
+    }
+
     // Verificar email duplicado (en toda la tabla users, no solo clientes)
     const existingEmail = await customerModel.getByEmail(email);
     if (existingEmail) {
@@ -174,11 +266,13 @@ const create = async (req, res) => {
       }
     }
 
-    const userId = req.user?.id || null;
     const customer = await customerModel.create(
       { full_name, email, phone, password, birth_date },
-      { dni, customer_type, address, district, reference, latitude, longitude, loyalty_level, credit_limit, referrer_id },
-      userId
+      {
+        dni, customer_type, address, district, reference, latitude, longitude,
+        loyalty_level, credit_limit, credit_days, payment_behavior, referrer_id
+      },
+      req.user
     );
 
     res.status(201).json({
@@ -234,6 +328,8 @@ const update = async (req, res) => {
       longitude,
       loyalty_level,
       credit_limit,
+      credit_days,
+      payment_behavior,
       status
     } = req.body;
 
@@ -242,6 +338,27 @@ const update = async (req, res) => {
       return res.status(404).json({
         success: false,
         error: 'Cliente no encontrado'
+      });
+    }
+
+    const commercialError = validateCommercialData({
+      payment_behavior,
+      credit_limit: credit_limit !== undefined ? credit_limit : existing.credit_limit,
+      credit_days
+    });
+    if (commercialError) {
+      return res.status(400).json({ success: false, error: commercialError });
+    }
+
+    // Base ve la calificación de pago pero no puede cambiarla
+    if (
+      payment_behavior !== undefined &&
+      payment_behavior !== existing.payment_behavior &&
+      !canEditPaymentBehavior(req.user?.role_code)
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: 'Solo Gerencia puede modificar el comportamiento de pago'
       });
     }
 
@@ -274,12 +391,14 @@ const update = async (req, res) => {
       }
     }
 
-    const userId = req.user?.id || null;
     const customer = await customerModel.update(
       id,
       { full_name, email, phone, birth_date, password },
-      { dni, customer_type, address, district, reference, latitude, longitude, loyalty_level, credit_limit, status },
-      userId
+      {
+        dni, customer_type, address, district, reference, latitude, longitude,
+        loyalty_level, credit_limit, credit_days, payment_behavior, status
+      },
+      req.user
     );
 
     res.json({
@@ -325,8 +444,7 @@ const deactivate = async (req, res) => {
       });
     }
 
-    const userId = req.user?.id || null;
-    await customerModel.deactivate(id, userId);
+    await customerModel.deactivate(id, req.user);
 
     res.json({
       success: true,
@@ -370,8 +488,7 @@ const activate = async (req, res) => {
       });
     }
 
-    const userId = req.user?.id || null;
-    await customerModel.activate(id, userId);
+    await customerModel.activate(id, req.user);
 
     res.json({
       success: true,
@@ -408,8 +525,7 @@ const remove = async (req, res) => {
       });
     }
 
-    const userId = req.user?.id || null;
-    await customerModel.remove(id, userId);
+    await customerModel.remove(id, req.user);
 
     res.json({
       success: true,
@@ -508,8 +624,7 @@ const updateLoyaltyLevel = async (req, res) => {
       });
     }
 
-    const userId = req.user?.id || null;
-    const customer = await customerModel.updateLoyaltyLevel(id, loyalty_level, userId);
+    const customer = await customerModel.updateLoyaltyLevel(id, loyalty_level, req.user);
 
     res.json({
       success: true,
@@ -585,6 +700,8 @@ const getByReferralCode = async (req, res) => {
 
 module.exports = {
   getAll,
+  getStats,
+  getRegistrars,
   list,
   getById,
   getByReferralCode,

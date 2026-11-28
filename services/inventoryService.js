@@ -71,6 +71,7 @@ const updateStock = async (data, userId, externalClient = null) => {
     empties_given = 0,
     supplier_id,
     order_id,
+    purchase_id,
     reason,
     reference_document
   } = data;
@@ -186,8 +187,8 @@ const updateStock = async (data, userId, externalClient = null) => {
         product_id, warehouse_id, movement_type, quantity,
         quantity_full, quantity_empty, previous_stock, new_stock,
         supplier_id, order_id, reason, reference_document,
-        status, user_id_register
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 1, $13)
+        status, user_id_register, empties_given, purchase_id
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 1, $13, $14, $15)
       RETURNING *
     `;
     const movementResult = await client.query(movementQuery, [
@@ -203,7 +204,10 @@ const updateStock = async (data, userId, externalClient = null) => {
       order_id || null,
       reason || null,
       reference_document || null,
-      userId
+      userId,
+      // Vacíos entregados al proveedor (solo aplica a entradas de envases)
+      isEnvase && movement_type === 'ENTRADA' ? (parseInt(empties_given, 10) || 0) : 0,
+      purchase_id || null
     ]);
 
     if (shouldManageTransaction) {

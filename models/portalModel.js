@@ -1,4 +1,6 @@
 const pool = require('../config/db');
+const customerModel = require('./customerModel');
+const customerHistoryModel = require('./customerHistoryModel');
 
 /**
  * Obtener resumen de cuenta del cliente
@@ -78,7 +80,8 @@ const getSummary = async (userId) => {
       order_number,
       order_status AS status,
       total,
-      order_datetime AS created_at
+      order_datetime AS created_at,
+      scheduled_at
     FROM orders
     WHERE customer_id = $1 AND status != 0
     ORDER BY order_datetime DESC
@@ -90,12 +93,12 @@ const getSummary = async (userId) => {
   // Obtener configuraciones: saldo GANAGAS minimo y pedidos requeridos para mantenimiento
   const configQuery = `
     SELECT key, value FROM configurations
-    WHERE key IN ('MIN_BALANCE_USE', 'PURCHASES_FOR_MAINTENANCE') AND status = 'active'
+    WHERE key IN ('MINIMO_USO_SALDO', 'PURCHASES_FOR_MAINTENANCE') AND status = 'active'
   `;
   const configResult = await pool.query(configQuery);
   const configs = {};
   configResult.rows.forEach(row => { configs[row.key] = row.value; });
-  const minBalance = parseFloat(configs['MIN_BALANCE_USE'] || '5');
+  const minBalance = parseFloat(configs['MINIMO_USO_SALDO'] || '5');
   const ordersRequiredForMaintenance = parseInt(configs['PURCHASES_FOR_MAINTENANCE'] || '12');
 
   return {
@@ -142,18 +145,34 @@ const getMyOrders = async (customerId, filters = {}) => {
     limit = 10,
     order_status,
     date_from,
-    date_to
+    date_to,
+    scheduled // 'upcoming' = programados aún sin entregar | 'all' = todos los programados
   } = filters;
 
   const offset = (page - 1) * limit;
 
-  let whereClause = `WHERE o.customer_id = $1 AND o.status != 0`;
+  let whereClause = `WHERE o.customer_id = $1 AND o.status != 0 AND o.order_status != 'DELETED'`;
   const params = [customerId];
   let paramIndex = 2;
+  let orderBy = 'o.order_datetime DESC';
 
-  if (order_status) {
+  if (order_status === 'PENDIENTE') {
+    // Para el cliente "Pendiente" = aún no sale a reparto (los del portal nacen CONFIRMADO)
+    whereClause += ` AND o.order_status IN ('PENDIENTE', 'CONFIRMADO', 'ASIGNADO')`;
+  } else if (order_status) {
     whereClause += ` AND o.order_status = $${paramIndex++}`;
     params.push(order_status);
+  }
+
+  if (scheduled === 'upcoming') {
+    whereClause += ` AND o.scheduled_at IS NOT NULL AND o.order_status NOT IN ('ENTREGADO', 'CANCELADO')`;
+    orderBy = 'o.scheduled_at ASC';
+  } else if (scheduled === 'all') {
+    whereClause += ` AND o.scheduled_at IS NOT NULL`;
+    // Próximas entregas primero (la más cercana arriba) y luego el historial
+    orderBy = `CASE WHEN o.order_status IN ('ENTREGADO', 'CANCELADO') THEN 1 ELSE 0 END,
+      CASE WHEN o.order_status IN ('ENTREGADO', 'CANCELADO') THEN NULL ELSE o.scheduled_at END ASC,
+      o.scheduled_at DESC`;
   }
 
   if (date_from) {
@@ -188,6 +207,7 @@ const getMyOrders = async (customerId, filters = {}) => {
       o.payment_method,
       o.is_credit,
       o.order_datetime AS created_at,
+      o.scheduled_at,
       o.delivery_address,
       o.delivery_reference,
       o.delivery_datetime,
@@ -196,7 +216,7 @@ const getMyOrders = async (customerId, filters = {}) => {
     FROM orders o
     LEFT JOIN users u_deliverer ON o.deliverer_id = u_deliverer.id
     ${whereClause}
-    ORDER BY o.order_datetime DESC
+    ORDER BY ${orderBy}
     LIMIT $${paramIndex++} OFFSET $${paramIndex}
   `;
   params.push(limit, offset);
@@ -272,6 +292,8 @@ const getOrderDetail = async (orderId, customerId) => {
     payment_method: order.payment_method,
     is_credit: order.is_credit,
     created_at: order.order_datetime,
+    scheduled_at: order.scheduled_at,
+    notes: order.notes,
     delivery_address: order.delivery_address,
     delivery_reference: order.delivery_reference,
     delivery_datetime: order.delivery_datetime,
@@ -438,7 +460,8 @@ const getReferralCode = async (customerId) => {
 };
 
 /**
- * Actualizar perfil del cliente (datos de usuario y cliente)
+ * Actualizar perfil del cliente (datos de usuario y cliente).
+ * Los cambios que hace el propio cliente desde la app quedan en su historial.
  */
 const updateProfile = async (userId, data) => {
   const { full_name, phone, email, birth_date, address, district, reference } = data;
@@ -446,6 +469,10 @@ const updateProfile = async (userId, data) => {
 
   try {
     await client.query('BEGIN');
+
+    const customerRow = await client.query('SELECT id FROM customers WHERE user_id = $1', [userId]);
+    const customerId = customerRow.rows[0]?.id || null;
+    const before = customerId ? await customerModel.getAuditSnapshot(client, customerId, { lock: true }) : null;
 
     // Actualizar datos de usuario
     const userFields = [];
@@ -514,6 +541,20 @@ const updateProfile = async (userId, data) => {
         RETURNING *
       `;
       customerResult = await client.query(customerQuery, customerParams);
+    }
+
+    if (before) {
+      const after = await customerModel.getAuditSnapshot(client, customerId);
+      const changes = customerHistoryModel.diff(before, after);
+      if (changes.length > 0) {
+        await customerHistoryModel.log(client, {
+          customerId,
+          action: customerHistoryModel.ACTIONS.EDICION,
+          changes,
+          actor: { id: userId, role_code: 'CLIENTE' },
+          source: customerHistoryModel.SOURCES.PORTAL
+        });
+      }
     }
 
     await client.query('COMMIT');
@@ -617,7 +658,10 @@ const getAvailableProducts = async (customerId) => {
       p.available_stock,
       p.container_price,
       p.image_path,
+      p.description,
+      p.brand_id,
       p.unit_id,
+      mu.name AS unit_name,
       mu.abbreviation AS unit_abbreviation,
       mu.allows_decimals AS unit_allows_decimals,
       b.name AS brand,
@@ -641,7 +685,9 @@ const getAvailableProducts = async (customerId) => {
     id: product.id,
     code: product.code,
     name: product.name,
+    description: product.description || null,
     brand: product.brand,
+    brand_id: product.brand_id,
     product_type: product.product_type,
     balloon_type: product.balloon_type,
     is_exchangeable: product.is_exchangeable,
@@ -653,6 +699,7 @@ const getAvailableProducts = async (customerId) => {
     stock: parseFloat(product.available_stock || 0),
     container_price: product.container_price ? parseFloat(product.container_price) : 0,
     image_path: product.image_path || null,
+    unit_name: product.unit_name || null,
     unit_abbreviation: product.unit_abbreviation || null,
     unit_allows_decimals: product.unit_allows_decimals || false
   }));

@@ -1,5 +1,5 @@
 const pool = require('../config/db');
-const emptyContainerStock = require('./emptyContainerStockModel');
+const containerReturnService = require('../services/containerReturnService');
 
 /**
  * Obtener resumen diario del repartidor
@@ -40,7 +40,7 @@ const getDailySummary = async (delivererId, date = null) => {
   const loansQuery = `
     SELECT COUNT(DISTINCT cl.customer_id) AS pending_loans
     FROM customer_loans cl
-    WHERE cl.status = 1
+    WHERE cl.status IN (1, 2)
       AND cl.debt_type = 'NOS_DEBEN'
       AND (cl.quantity - cl.quantity_returned) > 0
   `;
@@ -80,7 +80,7 @@ const getPendingLoans = async () => {
     FROM customer_loans cl
     JOIN customers c ON cl.customer_id = c.id
     JOIN users u ON c.user_id = u.id
-    WHERE cl.status = 1
+    WHERE cl.status IN (1, 2)
       AND cl.debt_type = 'NOS_DEBEN'
       AND (cl.quantity - cl.quantity_returned) > 0
     GROUP BY cl.customer_id, u.full_name, u.phone, c.address, c.reference,
@@ -133,7 +133,7 @@ const searchLoans = async (searchTerm) => {
     FROM customer_loans cl
     JOIN customers c ON cl.customer_id = c.id
     JOIN users u ON c.user_id = u.id
-    WHERE cl.status = 1
+    WHERE cl.status IN (1, 2)
       AND cl.debt_type = 'NOS_DEBEN'
       AND (cl.quantity - cl.quantity_returned) > 0
       AND (u.full_name ILIKE $1 OR u.phone ILIKE $1)
@@ -207,72 +207,21 @@ const registerLoanReturn = async (customerId, returns, notes, userId, warehouseI
 
     const returnedItems = [];
 
+    // Lógica única de devolución (FIFO, estados 1/2/3 como Gerencia, vacíos al almacén)
     for (const item of returns) {
       const { container_type, quantity_returned } = item;
-
-      if (quantity_returned <= 0) {
-        throw new Error('La cantidad devuelta debe ser mayor a cero');
-      }
-
-      if (!container_type || !['BALON_GAS', 'BIDON_AGUA'].includes(container_type)) {
-        throw new Error('Tipo de envase inválido');
-      }
-
-      const loansQuery = `
-        SELECT id, quantity, quantity_returned
-        FROM customer_loans
-        WHERE customer_id = $1
-          AND container_type = $2
-          AND debt_type = 'NOS_DEBEN'
-          AND (quantity - quantity_returned) > 0
-          AND status = 1
-        ORDER BY date_time_register ASC
-      `;
-      const loansResult = await client.query(loansQuery, [customerId, container_type]);
-
-      if (loansResult.rows.length === 0) {
-        const label = container_type === 'BALON_GAS' ? 'balones de gas' : 'bidones de agua';
-        throw new Error(`No hay préstamos pendientes de ${label}`);
-      }
-
-      let remainingToReturn = quantity_returned;
-
-      for (const loan of loansResult.rows) {
-        if (remainingToReturn <= 0) break;
-
-        const pendingQty = loan.quantity - loan.quantity_returned;
-        const qtyToApply = Math.min(remainingToReturn, pendingQty);
-
-        await client.query(`
-          UPDATE customer_loans
-          SET quantity_returned = quantity_returned + $1,
-              user_id_modification = $2,
-              date_time_modification = NOW()
-          WHERE id = $3
-        `, [qtyToApply, userId, loan.id]);
-
-        await client.query(`
-          INSERT INTO customer_loan_returns (
-            customer_loan_id, customer_id, quantity_returned, returned_by,
-            warehouse_id, notes, status, user_id_registration, date_time_registration
-          ) VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, NOW())
-        `, [loan.id, customerId, qtyToApply, userId, warehouseId, notes, userId]);
-
-        remainingToReturn -= qtyToApply;
-      }
-
-      if (remainingToReturn > 0) {
-        const label = container_type === 'BALON_GAS' ? 'balones de gas' : 'bidones de agua';
-        throw new Error(`Cantidad devuelta excede el préstamo pendiente de ${label}`);
-      }
-
-      if (warehouseId) {
-        await emptyContainerStock.increment(container_type, warehouseId, quantity_returned, client);
-      }
-
+      const result = await containerReturnService.applyCustomerReturn(client, {
+        customerId,
+        containerType: container_type,
+        quantity: Number(quantity_returned),
+        warehouseId,
+        returnedBy: userId,
+        userId,
+        notes
+      });
       returnedItems.push({
         container_type,
-        quantity_returned,
+        quantity_returned: result.quantity,
         warehouse_id: warehouseId
       });
     }

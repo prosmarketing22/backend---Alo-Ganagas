@@ -4,6 +4,7 @@ const multer = require('multer');
 const orderController = require('../controllers/orderController');
 const paymentMethodConfigModel = require('../models/paymentMethodConfigModel');
 const authMiddleware = require('../middleware/authMiddleware');
+const verificarRol = require('../middleware/verificarRol');
 
 // Almacenamiento en memoria (se sube a S3 en el controller)
 const storage = multer.memoryStorage();
@@ -63,6 +64,9 @@ router.get('/payment-methods', async (req, res) => {
 // Rutas especiales (deben ir antes de :id)
 router.get('/summary', orderController.getSummary);
 router.get('/status-counts', orderController.getStatusCounts);
+router.get('/dispatch-counts', orderController.getDispatchCounts);
+// Calendario de pedidos programados (vista del gerente)
+router.get('/calendar', verificarRol(['GERENTE', 'BASE']), orderController.getCalendar);
 router.get('/pending', orderController.getPending);
 router.get('/pending/count', orderController.getPendingCount);
 router.get('/deliverers', orderController.getDeliverers);

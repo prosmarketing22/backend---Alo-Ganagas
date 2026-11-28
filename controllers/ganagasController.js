@@ -1,5 +1,6 @@
 const ganagasModel = require('../models/ganagasModel');
 const compensacionService = require('../services/compensacionService');
+const { MANUAL_REWARD_ORIGINS } = require('../models/sqlFragments/ganagasRewards');
 
 /**
  * Obtener historial de movimientos de un cliente
@@ -162,7 +163,7 @@ const getStatistics = async (req, res) => {
  */
 const registerManualAdjustment = async (req, res) => {
   try {
-    const { customer_id, amount, description } = req.body;
+    const { customer_id, amount, description, reward_origin } = req.body;
     const userId = req.user?.id;
 
     if (!customer_id || amount === undefined) {
@@ -172,11 +173,21 @@ const registerManualAdjustment = async (req, res) => {
       });
     }
 
+    // Origen de la recompensa para el reporte de utilidad (AJUSTE por defecto)
+    const origin = String(reward_origin || 'AJUSTE').toUpperCase();
+    if (!MANUAL_REWARD_ORIGINS.includes(origin)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Origen del ajuste no válido'
+      });
+    }
+
     const movement = await compensacionService.registerMovement({
       customer_id,
       bonus_type: 'AJUSTE_MANUAL',
       amount: parseFloat(amount),
       description: description || 'Ajuste manual de saldo',
+      reward_origin: origin,
       userId
     });
 

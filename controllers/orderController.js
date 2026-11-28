@@ -20,7 +20,10 @@ const getAll = async (req, res) => {
                  req.query.is_credit === 'false' ? false : undefined,
       date_from: req.query.date_from,
       date_to: req.query.date_to,
-      search: req.query.search
+      search: req.query.search,
+      // Agenda de despacho: 'today' | 'scheduled'; tipo: 'scheduled' | 'immediate'
+      dispatch: ['today', 'scheduled'].includes(req.query.dispatch) ? req.query.dispatch : undefined,
+      schedule_type: ['scheduled', 'immediate'].includes(req.query.schedule_type) ? req.query.schedule_type : undefined
     };
 
     const result = await orderModel.getAll(filters);
@@ -383,6 +386,45 @@ const getStatusCounts = async (req, res) => {
 };
 
 /**
+ * Calendario de pedidos programados: GET /orders/calendar?from=YYYY-MM-DD&to=YYYY-MM-DD
+ * (fechas en hora de Lima, inclusive; máximo 62 días por consulta)
+ */
+const CALENDAR_MAX_DAYS = 62;
+const isDateStr = (value) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+  !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
+
+const getCalendar = async (req, res) => {
+  try {
+    const { from, to } = req.query;
+    if (!isDateStr(from) || !isDateStr(to)) {
+      return res.status(400).json({ success: false, message: 'Parámetros from y to requeridos (YYYY-MM-DD)' });
+    }
+    const days = (Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000;
+    if (days < 0 || days > CALENDAR_MAX_DAYS) {
+      return res.status(400).json({ success: false, message: `El rango debe ser de 0 a ${CALENDAR_MAX_DAYS} días` });
+    }
+    const orders = await orderModel.getCalendar(from, to);
+    res.json({ success: true, data: orders });
+  } catch (error) {
+    console.error('Error en getCalendar:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Conteos de la agenda de despacho (para hoy / programados próximos días)
+ */
+const getDispatchCounts = async (req, res) => {
+  try {
+    const counts = await orderModel.getDispatchCounts();
+    res.json({ success: true, data: counts });
+  } catch (error) {
+    console.error('Error en getDispatchCounts:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
  * Obtener resumen de pedidos
  */
 const getSummary = async (req, res) => {
@@ -656,6 +698,8 @@ module.exports = {
   getByCustomer,
   getSummary,
   getStatusCounts,
+  getDispatchCounts,
+  getCalendar,
   getDeliverers,
   getMyOrders,
   getMyCylinderExchanges,

@@ -245,6 +245,10 @@ model customer_credit_transactions {
   date_time_registration                                         DateTime?                       @default(now()) @db.Timestamptz(6)
   user_id_modification                                           Int?
   date_time_modification                                         DateTime?                       @db.Timestamptz(6)
+  /// Vencimiento propio de cada CARGO (trigger trg_cct_set_due_date) y calificación vigente en cada ABONO
+  credit_days                                                    Int?
+  due_date                                                       DateTime?                       @db.Date
+  payment_behavior                                               String?                         @db.VarChar(20)
   credit_collection_assignments                                  credit_collection_assignments[]
   users_customer_credit_transactions_collected_byTousers         users?                          @relation("customer_credit_transactions_collected_byTousers", fields: [collected_by], references: [id], onUpdate: NoAction, map: "fk_cct_collected_by")
   customers                                                      customers                       @relation(fields: [customer_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_cct_customer")
@@ -350,6 +354,10 @@ model customers {
   user_id_modification                                               Int?
   date_time_modification                                             DateTime?                       @db.Timestamptz(6)
   referral_code                                                      String                          @unique @db.VarChar(20)
+  /// Columnas creadas por models/customerProfileSchema.js (migración automática al arrancar)
+  registration_role                                                  String?                         @db.VarChar(20)
+  credit_days                                                        Int                             @default(0)
+  payment_behavior                                                   String                          @default("PUNTUAL") @db.VarChar(20)
   credit_collection_assignments                                      credit_collection_assignments[]
   customer_credit_transactions                                       customer_credit_transactions[]
   customer_loan_returns                                              customer_loan_returns[]
@@ -798,6 +806,7 @@ model orders {
   exchange_preregistered_details                Json?
   preregistration_notes                         String?                        @db.VarChar(500)
   cash_register_id                              Int?
+  scheduled_at                                  DateTime?                      @db.Timestamptz(6)
   customer_credit_transactions                  customer_credit_transactions[]
   customer_loans                                customer_loans[]
   cylinder_exchanges                            cylinder_exchanges[]
@@ -1284,4 +1293,20 @@ enum enum_tipo_movimiento {
   SALIDA
   AJUSTE
   TRANSFERENCIA
+}
+
+/// Historial de modificaciones del cliente (models/customerHistoryModel.js).
+/// Tabla creada por models/customerProfileSchema.js; FK a customers (CASCADE) y users (SET NULL) definidas en SQL.
+model customer_audit_log {
+  id          Int      @id @default(autoincrement())
+  customer_id Int
+  action      String   @db.VarChar(30)
+  changes     Json     @default("[]")
+  source      String   @default("CLIENTES") @db.VarChar(20)
+  notes       String?  @db.VarChar(255)
+  user_id     Int?
+  user_role   String?  @db.VarChar(20)
+  created_at  DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([customer_id, created_at(sort: Desc)], map: "idx_customer_audit_log_customer")
 }

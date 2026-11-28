@@ -1,8 +1,11 @@
 const portalModel = require('../models/portalModel');
 const orderModel = require('../models/orderModel');
+const customerServiceModel = require('../models/customerServiceModel');
+const paymentMethodConfigModel = require('../models/paymentMethodConfigModel');
 const pool = require('../config/db');
 const path = require('path');
 const s3Service = require('../services/s3Service');
+const { streamOsinergminFile } = require('../utils/osinergminFiles');
 
 /**
  * Obtener resumen de cuenta del cliente autenticado
@@ -56,7 +59,8 @@ const getMyOrders = async (req, res) => {
       limit: req.query.limit,
       order_status: req.query.order_status || req.query.status,
       date_from: req.query.date_from,
-      date_to: req.query.date_to
+      date_to: req.query.date_to,
+      scheduled: ['upcoming', 'all'].includes(req.query.scheduled) ? req.query.scheduled : undefined
     };
 
     const result = await portalModel.getMyOrders(customerId, filters);
@@ -148,7 +152,8 @@ const createOrder = async (req, res) => {
       payment_method = 'EFECTIVO',
       use_ganagas = false,
       ganagas_amount = 0,
-      notes
+      notes,
+      scheduled_at
     } = bodyData;
 
     if (!products || products.length === 0) {
@@ -157,6 +162,24 @@ const createOrder = async (req, res) => {
 
     if (!delivery_address) {
       return res.status(400).json({ success: false, message: 'Debe especificar dirección de entrega' });
+    }
+
+    // El método elegido debe ser uno de los configurados (EFECTIVO siempre está disponible)
+    const activeMethods = await paymentMethodConfigModel.getActivePaymentMethods();
+    if (!activeMethods.some(m => m.method_type === payment_method)) {
+      return res.status(400).json({ success: false, message: 'El método de pago seleccionado no está disponible' });
+    }
+
+    // Pedido programado: "YYYY-MM-DDTHH:MM" en hora de Lima, dentro del
+    // horario de atención configurado por el GERENTE.
+    let scheduledAt = null;
+    if (scheduled_at) {
+      const settings = await customerServiceModel.getSettings();
+      const validation = customerServiceModel.validateScheduledAt(settings, scheduled_at);
+      if (!validation.ok) {
+        return res.status(400).json({ success: false, message: validation.message });
+      }
+      scheduledAt = validation.date;
     }
 
     // Validar voucher para métodos que no son efectivo
@@ -175,6 +198,8 @@ const createOrder = async (req, res) => {
       product_id: p.product_id,
       quantity: p.quantity,
       is_exchange: p.is_exchange || false,
+      // Venta con envase nuevo (COMPLETO): el backend cobra el precio del envase
+      includes_container: p.includes_container === true || p.includes_container === 'true',
       notes: p.notes || null
     }));
 
@@ -191,7 +216,8 @@ const createOrder = async (req, res) => {
       ganagas_amount: parseFloat(ganagas_amount) || 0,
       notes: notes || null,
       details,
-      voucher_path: voucherPath
+      voucher_path: voucherPath,
+      scheduled_at: scheduledAt
     };
 
     // Crear pedido usando orderModel.createFromPortal (sin validar stock)
@@ -201,7 +227,7 @@ const createOrder = async (req, res) => {
     res.status(201).json({
       success: true,
       data: order,
-      message: 'Pedido creado exitosamente'
+      message: scheduledAt ? 'Pedido programado exitosamente' : 'Pedido creado exitosamente'
     });
   } catch (error) {
     console.error('Error en createOrder:', error);
@@ -465,26 +491,13 @@ const getOsinergminDocuments = async (req, res) => {
 };
 
 /**
- * Resolver key S3 de archivo OSINERGMIN
- * Maneja tanto keys S3 nuevas como paths absolutos antiguos
- */
-const resolveOsinergminS3Key = (storedPath) => {
-  const key = s3Service.pathToKey(storedPath);
-  // Si el key no empieza con OSINERGMIN/, extraer solo el filename y ponerle el prefijo
-  if (key && !key.startsWith('OSINERGMIN/')) {
-    const fileName = key.split('/').pop();
-    return `OSINERGMIN/${fileName}`;
-  }
-  return key;
-};
-
-/**
  * Previsualizar documento OSINERGMIN (inline)
  */
 const previewDocument = async (req, res) => {
   try {
     const { id } = req.params;
 
+    // Portal del cliente: solo documentos activos y publicados
     const query = `
       SELECT file_path, original_filename AS file_name, mime_type AS file_type
       FROM osinergmin_documents
@@ -499,24 +512,8 @@ const previewDocument = async (req, res) => {
       });
     }
 
-    const document = result.rows[0];
-    const s3Key = resolveOsinergminS3Key(document.file_path);
-
-    if (!s3Key) {
-      return res.status(404).json({
-        success: false,
-        message: 'Archivo no encontrado en el servidor'
-      });
-    }
-
-    const s3Response = await s3Service.getFile(s3Key);
-    res.setHeader('Content-Type', document.file_type);
-    res.setHeader('Content-Disposition', `inline; filename="${document.file_name}"`);
-    s3Response.Body.pipe(res);
+    await streamOsinergminFile(res, result.rows[0], 'inline');
   } catch (error) {
-    if (error.name === 'NoSuchKey') {
-      return res.status(404).json({ success: false, message: 'Archivo no encontrado en el servidor' });
-    }
     console.error('Error en previewDocument:', error);
     res.status(500).json({ success: false, message: error.message });
   }
@@ -529,6 +526,7 @@ const downloadDocument = async (req, res) => {
   try {
     const { id } = req.params;
 
+    // Portal del cliente: solo documentos activos y publicados
     const query = `
       SELECT file_path, original_filename AS file_name, mime_type AS file_type
       FROM osinergmin_documents
@@ -543,24 +541,8 @@ const downloadDocument = async (req, res) => {
       });
     }
 
-    const document = result.rows[0];
-    const s3Key = resolveOsinergminS3Key(document.file_path);
-
-    if (!s3Key) {
-      return res.status(404).json({
-        success: false,
-        message: 'Archivo no encontrado en el servidor'
-      });
-    }
-
-    const s3Response = await s3Service.getFile(s3Key);
-    res.setHeader('Content-Type', document.file_type);
-    res.setHeader('Content-Disposition', `attachment; filename="${document.file_name}"`);
-    s3Response.Body.pipe(res);
+    await streamOsinergminFile(res, result.rows[0], 'attachment');
   } catch (error) {
-    if (error.name === 'NoSuchKey') {
-      return res.status(404).json({ success: false, message: 'Archivo no encontrado en el servidor' });
-    }
     console.error('Error en downloadDocument:', error);
     res.status(500).json({ success: false, message: error.message });
   }

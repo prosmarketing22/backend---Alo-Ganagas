@@ -314,12 +314,12 @@ const getOrders = async (req, res) => {
 };
 
 /**
- * Obtener métodos de pago disponibles
+ * Obtener métodos de pago que se pueden asignar a una caja (sin MIXTO ni CREDITO)
  */
 const getPaymentMethods = async (req, res) => {
   res.json({
     success: true,
-    data: cashRegisterModel.PAYMENT_METHODS
+    data: cashRegisterModel.OPENING_PAYMENT_METHODS
   });
 };
 

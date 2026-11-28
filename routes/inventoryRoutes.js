@@ -23,6 +23,7 @@ router.post('/preview-adjustment', verificarToken, inventoryController.previewAd
 router.get('/reconciliation/stock/:warehouseId', verificarToken, inventoryController.getStockForReconciliation);
 router.post('/reconciliation', verificarToken, inventoryController.saveReconciliation);
 router.get('/reconciliation/history', verificarToken, inventoryController.getReconciliationHistory);
+router.get('/cylinder-control', verificarToken, inventoryController.getCylinderControl);
 
 // Endpoints para stock de envases vacíos
 router.get('/empty-stock', verificarToken, inventoryController.getEmptyContainerStock);

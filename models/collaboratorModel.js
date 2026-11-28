@@ -234,6 +234,7 @@ const remove = async (id, userId) => {
 
 /**
  * Obtener solo repartidores activos
+ * has_open_register indica si tiene caja abierta (requisito para ventas y cobranzas a su nombre)
  * @returns {Promise<Array>} Lista de repartidores
  */
 const getDeliverymen = async () => {
@@ -243,7 +244,13 @@ const getDeliverymen = async () => {
       u.full_name,
       u.email,
       u.phone,
-      u.status
+      u.status,
+      EXISTS (
+        SELECT 1 FROM cash_registers cr
+        WHERE cr.user_id = u.id
+          AND cr.register_status = 'ABIERTA'
+          AND cr.status = 'active'
+      ) AS has_open_register
     FROM users u
     WHERE u.role_id = 3 AND u.status = 'active'
     ORDER BY u.full_name ASC

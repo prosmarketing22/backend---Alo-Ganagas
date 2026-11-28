@@ -1,12 +1,101 @@
 const pool = require('../config/db');
 const bcrypt = require('bcrypt');
+const customerHistoryModel = require('./customerHistoryModel');
+const { OVERDUE_DEBT_JOIN } = require('./customerCreditModel');
+const {
+  DEFAULT_PAYMENT_BEHAVIOR,
+  DEFAULT_CREDIT_DAYS,
+  getPaymentCondition
+} = require('../utils/customerConstants');
+
+const { ACTIONS, SOURCES } = customerHistoryModel;
+
+/** Día de registro en hora de Lima (para filtros por rango de fechas) */
+const REGISTRATION_DAY_SQL = `(c.date_time_registration AT TIME ZONE 'America/Lima')::date`;
+
+const SORT_OPTIONS = {
+  name: 'u.full_name ASC',
+  registered_desc: 'c.date_time_registration DESC NULLS LAST, c.id DESC',
+  registered_asc: 'c.date_time_registration ASC NULLS LAST, c.id ASC',
+  debt_desc: 'c.pending_debt DESC, u.full_name ASC'
+};
+
+/**
+ * Condiciones WHERE del listado de clientes (compartidas por datos y conteo).
+ */
+const buildListFilters = (filters) => {
+  const {
+    customer_type, loyalty_level, status, search, has_debt, follow_up,
+    payment_behavior, payment_condition, registered_by, date_from, date_to
+  } = filters;
+  const conditions = [`c.status != 'deleted'`];
+  const params = [];
+  const add = (sql, value) => {
+    params.push(value);
+    conditions.push(sql.replace('?', `$${params.length}`));
+  };
+
+  if (customer_type) add('c.customer_type = ?', customer_type);
+  if (loyalty_level) add('c.loyalty_level = ?', loyalty_level);
+  if (status) add('c.status = ?', status);
+  if (payment_behavior) add('c.payment_behavior = ?', payment_behavior);
+  if (has_debt === 'true') conditions.push('c.pending_debt > 0');
+  if (payment_condition === 'CREDITO') conditions.push('c.credit_limit > 0');
+  if (payment_condition === 'CONTADO') conditions.push('c.credit_limit <= 0');
+
+  // Registrado por: id de usuario, o 'self' = auto-registro desde la app del cliente
+  if (registered_by === 'self') {
+    conditions.push('c.user_id_registration IS NULL');
+  } else if (registered_by && /^\d+$/.test(String(registered_by))) {
+    add('c.user_id_registration = ?', parseInt(registered_by, 10));
+  }
+
+  if (date_from) add(`${REGISTRATION_DAY_SQL} >= ?::date`, date_from);
+  if (date_to) add(`${REGISTRATION_DAY_SQL} <= ?::date`, date_to);
+
+  // Filtro de seguimiento (informativo): compara la ultima compra —o el registro
+  // si nunca compro— contra los 30 dias. Debe coincidir con INACTIVITY_DAYS del frontend.
+  const followUpRef = `COALESCE(lp.last_purchase_date, c.date_time_registration)`;
+  if (follow_up === 'stale') conditions.push(`${followUpRef} < NOW() - INTERVAL '30 days'`);
+  if (follow_up === 'ok') conditions.push(`${followUpRef} >= NOW() - INTERVAL '30 days'`);
+
+  if (search) {
+    params.push(`%${search}%`);
+    const p = `$${params.length}`;
+    conditions.push(`(u.full_name ILIKE ${p} OR u.email ILIKE ${p} OR c.dni ILIKE ${p} OR u.phone ILIKE ${p} OR c.address ILIKE ${p} OR c.district ILIKE ${p} OR c.referral_code ILIKE ${p})`);
+  }
+
+  return { where: `WHERE ${conditions.join(' AND ')}`, params };
+};
+
+const LIST_FROM = `
+  FROM customers c
+  JOIN users u ON c.user_id = u.id
+  LEFT JOIN users reg_u ON reg_u.id = c.user_id_registration
+  LEFT JOIN customers ref ON c.referrer_id = ref.id
+  LEFT JOIN users ref_u ON ref.user_id = ref_u.id
+  LEFT JOIN (
+    SELECT customer_id, MAX(order_datetime) AS last_purchase_date
+    FROM orders
+    WHERE order_status NOT IN ('CANCELADO', 'DELETED') AND status = 1
+    GROUP BY customer_id
+  ) lp ON lp.customer_id = c.id
+`;
 
 /**
  * Obtener todos los clientes con paginación y filtros
  */
-const getAll = async ({ page = 1, limit = 10, customer_type, loyalty_level, status, search, has_debt, follow_up }) => {
-  const offset = (page - 1) * limit;
-  let query = `
+const getAll = async ({ page = 1, limit = 10, sort = 'name', ...filters }) => {
+  const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 10, 1), 200);
+  const safePage = Math.max(parseInt(page, 10) || 1, 1);
+  const offset = (safePage - 1) * safeLimit;
+  const { where, params } = buildListFilters(filters);
+  const orderBy = SORT_OPTIONS[sort] || SORT_OPTIONS.name;
+
+  const countResult = await pool.query(`SELECT COUNT(*)::int AS total ${LIST_FROM} ${where}`, params);
+  const total = countResult.rows[0].total;
+
+  const result = await pool.query(`
     SELECT
       c.id,
       c.user_id,
@@ -21,7 +110,14 @@ const getAll = async ({ page = 1, limit = 10, customer_type, loyalty_level, stat
       c.ganagas_balance,
       c.loyalty_level,
       c.credit_limit,
+      c.credit_days,
       c.pending_debt,
+      c.payment_behavior,
+      c.risk_source,
+      c.risk_since,
+      c.risk_reason,
+      CASE WHEN c.credit_limit > 0 THEN 'CREDITO' ELSE 'CONTADO' END AS payment_condition,
+      od.overdue_debt,
       c.referrer_id,
       c.first_purchase_date,
       c.active_referrals_count,
@@ -31,79 +127,108 @@ const getAll = async ({ page = 1, limit = 10, customer_type, loyalty_level, stat
       c.last_maintenance_date,
       c.status,
       c.date_time_registration,
+      c.user_id_registration,
+      c.registration_role,
+      reg_u.full_name AS registered_by_name,
       u.full_name,
       u.email,
       u.phone,
-      u.birth_date,
+      to_char(u.birth_date, 'YYYY-MM-DD') AS birth_date,
       ref_u.full_name as referrer_name,
       ref.referral_code as referrer_code,
       lp.last_purchase_date
-    FROM customers c
-    JOIN users u ON c.user_id = u.id
-    LEFT JOIN customers ref ON c.referrer_id = ref.id
-    LEFT JOIN users ref_u ON ref.user_id = ref_u.id
-    LEFT JOIN (
-      SELECT customer_id, MAX(order_datetime) AS last_purchase_date
-      FROM orders
-      WHERE order_status NOT IN ('CANCELADO', 'DELETED') AND status = 1
-      GROUP BY customer_id
-    ) lp ON lp.customer_id = c.id
-    WHERE c.status != 'deleted'
-  `;
-  const params = [];
-  let paramIndex = 1;
-
-  if (customer_type) {
-    query += ` AND c.customer_type = $${paramIndex++}`;
-    params.push(customer_type);
-  }
-
-  if (loyalty_level) {
-    query += ` AND c.loyalty_level = $${paramIndex++}`;
-    params.push(loyalty_level);
-  }
-
-  if (status) {
-    query += ` AND c.status = $${paramIndex++}`;
-    params.push(status);
-  }
-
-  if (has_debt === 'true') {
-    query += ` AND c.pending_debt > 0`;
-  }
-
-  // Filtro de seguimiento (informativo): compara la ultima compra —o el registro
-  // si nunca compro— contra los 30 dias. Debe coincidir con INACTIVITY_DAYS del frontend.
-  const followUpRef = `COALESCE(lp.last_purchase_date, c.date_time_registration)`;
-  if (follow_up === 'stale') {
-    query += ` AND ${followUpRef} < NOW() - INTERVAL '30 days'`;
-  } else if (follow_up === 'ok') {
-    query += ` AND ${followUpRef} >= NOW() - INTERVAL '30 days'`;
-  }
-
-  if (search) {
-    query += ` AND (u.full_name ILIKE $${paramIndex} OR u.email ILIKE $${paramIndex} OR c.dni ILIKE $${paramIndex} OR u.phone ILIKE $${paramIndex} OR c.address ILIKE $${paramIndex} OR c.district ILIKE $${paramIndex})`;
-    params.push(`%${search}%`);
-    paramIndex++;
-  }
-
-  const countQuery = query.replace(/SELECT[\s\S]*?FROM/, 'SELECT COUNT(*) FROM');
-  const countResult = await pool.query(countQuery, params);
-  const total = parseInt(countResult.rows[0].count);
-
-  query += ` ORDER BY u.full_name ASC LIMIT $${paramIndex++} OFFSET $${paramIndex}`;
-  params.push(limit, offset);
-
-  const result = await pool.query(query, params);
+    ${LIST_FROM}
+    ${OVERDUE_DEBT_JOIN}
+    ${where}
+    ORDER BY ${orderBy}
+    LIMIT $${params.length + 1} OFFSET $${params.length + 2}
+  `, [...params, safeLimit, offset]);
 
   return {
     data: result.rows,
     pagination: {
-      page: parseInt(page),
-      limit: parseInt(limit),
+      page: safePage,
+      limit: safeLimit,
       total,
-      totalPages: Math.ceil(total / limit)
+      totalPages: Math.ceil(total / safeLimit)
     }
+  };
+};
+
+/**
+ * Indicadores del módulo de clientes (excluye eliminados).
+ */
+const getStats = async () => {
+  const result = await pool.query(`
+    SELECT
+      COUNT(*)::int AS total,
+      COUNT(*) FILTER (WHERE status = 'active')::int AS active,
+      COUNT(*) FILTER (WHERE status = 'inactive')::int AS inactive,
+      COUNT(*) FILTER (WHERE payment_behavior = 'PUNTUAL')::int AS puntual,
+      COUNT(*) FILTER (WHERE payment_behavior = 'DEMORA')::int AS demora,
+      COUNT(*) FILTER (WHERE payment_behavior = 'RIESGO')::int AS riesgo,
+      COUNT(*) FILTER (WHERE credit_limit > 0)::int AS with_credit,
+      COALESCE(SUM(pending_debt), 0) AS total_debt
+    FROM customers
+    WHERE status != 'deleted'
+  `);
+  return result.rows[0];
+};
+
+/**
+ * Usuarios que registraron clientes y cuántos registró cada uno
+ * (opcionalmente dentro de un rango de fechas de registro).
+ */
+const getRegistrars = async ({ date_from, date_to } = {}) => {
+  const conditions = [`c.status != 'deleted'`];
+  const params = [];
+  if (date_from) {
+    params.push(date_from);
+    conditions.push(`${REGISTRATION_DAY_SQL} >= $${params.length}::date`);
+  }
+  if (date_to) {
+    params.push(date_to);
+    conditions.push(`${REGISTRATION_DAY_SQL} <= $${params.length}::date`);
+  }
+
+  const result = await pool.query(`
+    SELECT
+      c.user_id_registration AS user_id,
+      COALESCE(u.full_name, 'Auto-registro (app del cliente)') AS full_name,
+      COALESCE(r.code, 'CLIENTE') AS role_code,
+      COUNT(*)::int AS customers_count
+    FROM customers c
+    LEFT JOIN users u ON u.id = c.user_id_registration
+    LEFT JOIN roles r ON r.id = u.role_id
+    WHERE ${conditions.join(' AND ')}
+    GROUP BY c.user_id_registration, u.full_name, r.code
+    ORDER BY customers_count DESC, full_name ASC
+  `, params);
+
+  return result.rows;
+};
+
+/**
+ * Estado auditable de un cliente (valores comparables con lo que llega al editar).
+ */
+const getAuditSnapshot = async (db, id, { lock = false } = {}) => {
+  const result = await db.query(`
+    SELECT
+      c.id, c.user_id, c.dni, c.customer_type, c.address, c.district, c.reference,
+      c.latitude, c.longitude, c.loyalty_level, c.credit_limit, c.credit_days,
+      c.payment_behavior, c.status,
+      u.full_name, u.email, u.phone, to_char(u.birth_date, 'YYYY-MM-DD') AS birth_date
+    FROM customers c
+    JOIN users u ON u.id = c.user_id
+    WHERE c.id = $1
+    ${lock ? 'FOR UPDATE OF c' : ''}
+  `, [id]);
+  const row = result.rows[0];
+  if (!row) return null;
+  return {
+    ...row,
+    payment_condition: getPaymentCondition(row.credit_limit),
+    location: customerHistoryModel.describeLocation(row.latitude, row.longitude)
   };
 };
 
@@ -113,7 +238,8 @@ const getAll = async ({ page = 1, limit = 10, customer_type, loyalty_level, stat
  * @param {boolean} filters.with_credit_only - Si es true, solo retorna clientes con credit_limit > 0
  */
 const getList = async (filters = {}) => {
-  let whereClause = `WHERE c.status = 'active'`;
+  // include_inactive: lista también los clientes dados de baja (consultas de historial)
+  let whereClause = filters.include_inactive ? `WHERE 1 = 1` : `WHERE c.status = 'active'`;
 
   if (filters.with_credit_only) {
     whereClause += ` AND c.credit_limit > 0`;
@@ -132,6 +258,7 @@ const getList = async (filters = {}) => {
       c.loyalty_level,
       c.credit_limit,
       c.pending_debt,
+      c.status,
       u.full_name,
       u.phone,
       u.email
@@ -163,7 +290,14 @@ const getById = async (id) => {
       c.ganagas_balance,
       c.loyalty_level,
       c.credit_limit,
+      c.credit_days,
       c.pending_debt,
+      c.payment_behavior,
+      c.risk_source,
+      c.risk_since,
+      c.risk_reason,
+      CASE WHEN c.credit_limit > 0 THEN 'CREDITO' ELSE 'CONTADO' END AS payment_condition,
+      od.overdue_debt,
       c.referrer_id,
       c.first_purchase_date,
       c.active_referrals_count,
@@ -173,17 +307,22 @@ const getById = async (id) => {
       c.last_maintenance_date,
       c.status,
       c.date_time_registration,
+      c.user_id_registration,
+      c.registration_role,
+      reg_u.full_name AS registered_by_name,
       u.full_name,
       u.email,
       u.phone,
-      u.birth_date,
+      to_char(u.birth_date, 'YYYY-MM-DD') AS birth_date,
       ref_u.full_name as referrer_name,
       ref.referral_code as referrer_code,
       (SELECT COUNT(*) FROM customers WHERE referrer_id = c.id AND status = 'active') as total_referrals
     FROM customers c
     JOIN users u ON c.user_id = u.id
+    LEFT JOIN users reg_u ON reg_u.id = c.user_id_registration
     LEFT JOIN customers ref ON c.referrer_id = ref.id
     LEFT JOIN users ref_u ON ref.user_id = ref_u.id
+    ${OVERDUE_DEBT_JOIN}
     WHERE c.id = $1
   `;
   const result = await pool.query(query, [id]);
@@ -236,9 +375,13 @@ const getByReferralCode = async (referralCode) => {
 };
 
 /**
- * Crear cliente (usuario + perfil cliente)
+ * Crear cliente (usuario + perfil cliente).
+ * Quién registró, con qué rol y cuándo se guardan automáticamente
+ * (user_id_registration, registration_role, date_time_registration) y no se editan.
+ * @param {Object} actor - usuario autenticado { id, role_code }
  */
-const create = async (userData, customerData, userId) => {
+const create = async (userData, customerData, actor) => {
+  const userId = actor?.id || null;
   const client = await pool.connect();
 
   try {
@@ -276,12 +419,14 @@ const create = async (userData, customerData, userId) => {
     const newUserId = userResult.rows[0].id;
 
     // Crear perfil de cliente
+    const creditLimit = parseFloat(customerData.credit_limit) || 0;
     const customerQuery = `
       INSERT INTO customers (
         user_id, dni, customer_type, address, district, reference,
-        latitude, longitude, loyalty_level, credit_limit, referrer_id,
-        status, user_id_registration
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active', $12)
+        latitude, longitude, loyalty_level, credit_limit, credit_days,
+        payment_behavior, referrer_id, status, user_id_registration,
+        registration_role, date_time_registration
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'active', $14, $15, NOW())
       RETURNING *
     `;
     const customerResult = await client.query(customerQuery, [
@@ -294,14 +439,24 @@ const create = async (userData, customerData, userId) => {
       customerData.latitude || null,
       customerData.longitude || null,
       customerData.loyalty_level || 'BRONCE',
-      customerData.credit_limit || 0,
+      creditLimit,
+      creditLimit > 0 ? (parseInt(customerData.credit_days, 10) || DEFAULT_CREDIT_DAYS) : 0,
+      customerData.payment_behavior || DEFAULT_PAYMENT_BEHAVIOR,
       customerData.referrer_id || null,
-      userId
+      userId,
+      actor?.role_code || null
     ]);
 
     const newCustomerId = customerResult.rows[0].id;
     // El trigger genera el referral_code automaticamente (BEFORE INSERT)
     // El RETURNING * incluye el codigo generado
+
+    await customerHistoryModel.log(client, {
+      customerId: newCustomerId,
+      action: ACTIONS.CREACION,
+      actor,
+      source: SOURCES.CLIENTES
+    });
 
     // Si tiene referidor, incrementar contador
     if (customerData.referrer_id) {
@@ -329,126 +484,107 @@ const create = async (userData, customerData, userId) => {
 };
 
 /**
- * Actualizar cliente
+ * Actualizar cliente.
+ * Compara el estado anterior con el nuevo y registra en el historial cada
+ * campo modificado (valor anterior → nuevo), quién lo hizo y cuándo.
+ * @param {Object} actor - usuario autenticado { id, role_code }
+ * @param {Object} options.source - módulo desde el que se edita (historial)
  */
-const update = async (id, userData, customerData, userId) => {
+const update = async (id, userData, customerData, actor, { source = SOURCES.CLIENTES } = {}) => {
+  const userId = actor?.id || null;
   const client = await pool.connect();
 
   try {
     await client.query('BEGIN');
 
-    // Obtener el user_id del cliente
-    const customerQuery = `SELECT user_id FROM customers WHERE id = $1`;
-    const customerResult = await client.query(customerQuery, [id]);
-    if (!customerResult.rows[0]) {
+    const before = await getAuditSnapshot(client, id, { lock: true });
+    if (!before) {
       throw new Error('Cliente no encontrado');
     }
-    const customerUserId = customerResult.rows[0].user_id;
 
     // Actualizar datos del usuario
     const userFields = [];
     const userValues = [];
-    let userParamIndex = 1;
+    const setUser = (column, value) => {
+      userValues.push(value);
+      userFields.push(`${column} = $${userValues.length}`);
+    };
 
-    if (userData.full_name !== undefined) {
-      userFields.push(`full_name = $${userParamIndex++}`);
-      userValues.push(userData.full_name);
-    }
-    if (userData.email !== undefined) {
-      userFields.push(`email = $${userParamIndex++}`);
-      userValues.push(userData.email.toLowerCase());
-    }
-    if (userData.phone !== undefined) {
-      userFields.push(`phone = $${userParamIndex++}`);
-      userValues.push(userData.phone);
-    }
-    if (userData.birth_date !== undefined) {
-      userFields.push(`birth_date = $${userParamIndex++}`);
-      // Convertir cadena vacía a null para campo de fecha
-      userValues.push(userData.birth_date === '' ? null : userData.birth_date);
-    }
-    if (userData.password) {
-      const hashedPassword = await bcrypt.hash(userData.password, 10);
-      userFields.push(`password = $${userParamIndex++}`);
-      userValues.push(hashedPassword);
-    }
+    if (userData.full_name !== undefined) setUser('full_name', userData.full_name);
+    if (userData.email !== undefined) setUser('email', userData.email.toLowerCase());
+    if (userData.phone !== undefined) setUser('phone', userData.phone);
+    // Cadena vacía = sin fecha
+    if (userData.birth_date !== undefined) setUser('birth_date', userData.birth_date === '' ? null : userData.birth_date);
+    if (userData.password) setUser('password', await bcrypt.hash(userData.password, 10));
 
     if (userFields.length > 0) {
-      userFields.push(`user_id_modification = $${userParamIndex++}`);
-      userValues.push(userId);
-      userFields.push(`date_time_modification = NOW()`);
-      userValues.push(customerUserId);
-
-      const userUpdateQuery = `
-        UPDATE users
-        SET ${userFields.join(', ')}
-        WHERE id = $${userParamIndex}
-      `;
-      await client.query(userUpdateQuery, userValues);
+      setUser('user_id_modification', userId);
+      userValues.push(before.user_id);
+      await client.query(
+        `UPDATE users SET ${userFields.join(', ')}, date_time_modification = NOW() WHERE id = $${userValues.length}`,
+        userValues
+      );
     }
 
     // Actualizar datos del cliente
     const custFields = [];
     const custValues = [];
-    let custParamIndex = 1;
+    const setCustomer = (column, value) => {
+      custValues.push(value);
+      custFields.push(`${column} = $${custValues.length}`);
+    };
+    // Cadena vacía = sin valor en campos numéricos
+    const emptyToNull = (value) => (value === '' ? null : value);
 
-    if (customerData.dni !== undefined) {
-      custFields.push(`dni = $${custParamIndex++}`);
-      custValues.push(customerData.dni);
-    }
-    if (customerData.customer_type !== undefined) {
-      custFields.push(`customer_type = $${custParamIndex++}`);
-      custValues.push(customerData.customer_type);
-    }
-    if (customerData.address !== undefined) {
-      custFields.push(`address = $${custParamIndex++}`);
-      custValues.push(customerData.address);
-    }
-    if (customerData.district !== undefined) {
-      custFields.push(`district = $${custParamIndex++}`);
-      custValues.push(customerData.district);
-    }
-    if (customerData.reference !== undefined) {
-      custFields.push(`reference = $${custParamIndex++}`);
-      custValues.push(customerData.reference);
-    }
-    if (customerData.latitude !== undefined) {
-      custFields.push(`latitude = $${custParamIndex++}`);
-      // Convertir cadena vacia a null para campo numerico
-      custValues.push(customerData.latitude === '' ? null : customerData.latitude);
-    }
-    if (customerData.longitude !== undefined) {
-      custFields.push(`longitude = $${custParamIndex++}`);
-      // Convertir cadena vacia a null para campo numerico
-      custValues.push(customerData.longitude === '' ? null : customerData.longitude);
-    }
-    if (customerData.credit_limit !== undefined) {
-      custFields.push(`credit_limit = $${custParamIndex++}`);
-      // Convertir cadena vacia a null para campo numerico
-      custValues.push(customerData.credit_limit === '' ? null : customerData.credit_limit);
-    }
-    if (customerData.loyalty_level !== undefined) {
-      custFields.push(`loyalty_level = $${custParamIndex++}`);
-      custValues.push(customerData.loyalty_level);
-    }
-    if (customerData.status !== undefined) {
-      custFields.push(`status = $${custParamIndex++}`);
-      custValues.push(customerData.status);
+    if (customerData.dni !== undefined) setCustomer('dni', customerData.dni);
+    if (customerData.customer_type !== undefined) setCustomer('customer_type', customerData.customer_type);
+    if (customerData.address !== undefined) setCustomer('address', customerData.address);
+    if (customerData.district !== undefined) setCustomer('district', customerData.district);
+    if (customerData.reference !== undefined) setCustomer('reference', customerData.reference);
+    if (customerData.latitude !== undefined) setCustomer('latitude', emptyToNull(customerData.latitude));
+    if (customerData.longitude !== undefined) setCustomer('longitude', emptyToNull(customerData.longitude));
+    if (customerData.loyalty_level !== undefined) setCustomer('loyalty_level', customerData.loyalty_level);
+    if (customerData.payment_behavior !== undefined) setCustomer('payment_behavior', customerData.payment_behavior);
+    if (customerData.status !== undefined) setCustomer('status', customerData.status);
+
+    // Condición de pago: sin límite = contado (los días de crédito no aplican)
+    const nextCreditLimit = customerData.credit_limit !== undefined
+      ? (parseFloat(customerData.credit_limit) || 0)
+      : (parseFloat(before.credit_limit) || 0);
+    if (customerData.credit_limit !== undefined) setCustomer('credit_limit', nextCreditLimit);
+    // Un cliente a crédito siempre tiene días autorizados (por defecto DEFAULT_CREDIT_DAYS)
+    if (nextCreditLimit <= 0) {
+      setCustomer('credit_days', 0);
+    } else if (customerData.credit_days !== undefined) {
+      setCustomer('credit_days', parseInt(customerData.credit_days, 10) || DEFAULT_CREDIT_DAYS);
+    } else if (!(before.credit_days > 0)) {
+      setCustomer('credit_days', DEFAULT_CREDIT_DAYS);
     }
 
-    custFields.push(`user_id_modification = $${custParamIndex++}`);
-    custValues.push(userId);
-    custFields.push(`date_time_modification = NOW()`);
-
+    setCustomer('user_id_modification', userId);
     custValues.push(id);
+    const result = await client.query(
+      `UPDATE customers SET ${custFields.join(', ')}, date_time_modification = NOW()
+       WHERE id = $${custValues.length}
+       RETURNING *`,
+      custValues
+    );
 
-    const custUpdateQuery = `
-      UPDATE customers
-      SET ${custFields.join(', ')}
-      WHERE id = $${custParamIndex}
-      RETURNING *
-    `;
-    const result = await client.query(custUpdateQuery, custValues);
+    // Historial: solo lo que realmente cambió
+    const after = await getAuditSnapshot(client, id);
+    const changes = customerHistoryModel.diff(before, after);
+    if (userData.password) {
+      changes.push({ field: 'password', label: 'Contraseña', from: null, to: 'Actualizada' });
+    }
+    if (changes.length > 0) {
+      await customerHistoryModel.log(client, {
+        customerId: id,
+        action: ACTIONS.EDICION,
+        changes,
+        actor,
+        source
+      });
+    }
 
     await client.query('COMMIT');
 
@@ -462,21 +598,39 @@ const update = async (id, userData, customerData, userId) => {
 };
 
 /**
+ * Registra un cambio de estado (activo / inactivo / eliminado) en el historial.
+ */
+const logStatusChange = (client, { id, action, from, to, actor }) =>
+  customerHistoryModel.log(client, {
+    customerId: id,
+    action,
+    changes: [{
+      field: 'status',
+      label: 'Estado',
+      from: customerHistoryModel.formatValue('status', from),
+      to: customerHistoryModel.formatValue('status', to)
+    }],
+    actor,
+    source: SOURCES.CLIENTES
+  });
+
+/**
  * Inactivar cliente (cambiar estado a 'inactive')
  */
-const deactivate = async (id, userId) => {
+const deactivate = async (id, actor) => {
+  const userId = actor?.id || null;
   const client = await pool.connect();
 
   try {
     await client.query('BEGIN');
 
     // Obtener user_id del cliente
-    const customerQuery = `SELECT user_id, referrer_id FROM customers WHERE id = $1`;
+    const customerQuery = `SELECT user_id, referrer_id, status FROM customers WHERE id = $1`;
     const customerResult = await client.query(customerQuery, [id]);
     if (!customerResult.rows[0]) {
       throw new Error('Cliente no encontrado');
     }
-    const { user_id: customerUserId, referrer_id } = customerResult.rows[0];
+    const { user_id: customerUserId, referrer_id, status: previousStatus } = customerResult.rows[0];
 
     // Inactivar usuario
     await client.query(`
@@ -505,6 +659,8 @@ const deactivate = async (id, userId) => {
       `, [referrer_id]);
     }
 
+    await logStatusChange(client, { id, action: ACTIONS.INACTIVACION, from: previousStatus, to: 'inactive', actor });
+
     await client.query('COMMIT');
     return { id };
   } catch (error) {
@@ -518,7 +674,8 @@ const deactivate = async (id, userId) => {
 /**
  * Reactivar cliente (cambiar estado a 'active')
  */
-const activate = async (id, userId) => {
+const activate = async (id, actor) => {
+  const userId = actor?.id || null;
   const client = await pool.connect();
 
   try {
@@ -564,6 +721,8 @@ const activate = async (id, userId) => {
       `, [referrer_id]);
     }
 
+    await logStatusChange(client, { id, action: ACTIONS.ACTIVACION, from: status, to: 'active', actor });
+
     await client.query('COMMIT');
     return { id };
   } catch (error) {
@@ -577,19 +736,20 @@ const activate = async (id, userId) => {
 /**
  * Eliminar cliente definitivamente (cambiar estado a 'deleted')
  */
-const remove = async (id, userId) => {
+const remove = async (id, actor) => {
+  const userId = actor?.id || null;
   const client = await pool.connect();
 
   try {
     await client.query('BEGIN');
 
     // Obtener user_id del cliente
-    const customerQuery = `SELECT user_id, referrer_id FROM customers WHERE id = $1`;
+    const customerQuery = `SELECT user_id, referrer_id, status FROM customers WHERE id = $1`;
     const customerResult = await client.query(customerQuery, [id]);
     if (!customerResult.rows[0]) {
       throw new Error('Cliente no encontrado');
     }
-    const { user_id: customerUserId, referrer_id } = customerResult.rows[0];
+    const { user_id: customerUserId, referrer_id, status: previousStatus } = customerResult.rows[0];
 
     // Marcar usuario como eliminado
     await client.query(`
@@ -617,6 +777,8 @@ const remove = async (id, userId) => {
         WHERE id = $1
       `, [referrer_id]);
     }
+
+    await logStatusChange(client, { id, action: ACTIONS.ELIMINACION, from: previousStatus, to: 'deleted', actor });
 
     await client.query('COMMIT');
     return { id };
@@ -690,20 +852,10 @@ const getReferrals = async (customerId) => {
 };
 
 /**
- * Actualizar nivel de lealtad
+ * Actualizar nivel de lealtad (mismo flujo que una edición: queda en el historial)
  */
-const updateLoyaltyLevel = async (id, level, userId) => {
-  const query = `
-    UPDATE customers
-    SET loyalty_level = $2,
-        user_id_modification = $3,
-        date_time_modification = NOW()
-    WHERE id = $1
-    RETURNING *
-  `;
-  const result = await pool.query(query, [id, level, userId]);
-  return result.rows[0] || null;
-};
+const updateLoyaltyLevel = (id, level, actor) =>
+  update(id, {}, { loyalty_level: level }, actor);
 
 /**
  * Actualizar saldo GANAGAS
@@ -796,6 +948,9 @@ const getBirthdays = async (month = null) => {
 
 module.exports = {
   getAll,
+  getStats,
+  getRegistrars,
+  getAuditSnapshot,
   getList,
   getById,
   getByUserId,

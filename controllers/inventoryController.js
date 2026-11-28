@@ -727,6 +727,40 @@ const getStockForReconciliation = async (req, res) => {
 };
 
 /**
+ * Control de balones (llenos por marca, vacíos, préstamos y total en control)
+ * GET /api/inventory/cylinder-control?warehouse_id=X  (sin warehouse_id = todos)
+ */
+const getCylinderControl = async (req, res) => {
+  try {
+    const rawWarehouse = req.query.warehouse_id;
+    let warehouseId = null;
+
+    if (rawWarehouse !== undefined && rawWarehouse !== '') {
+      warehouseId = parseInt(rawWarehouse, 10);
+      if (!Number.isInteger(warehouseId) || warehouseId <= 0) {
+        return res.status(400).json({
+          success: false,
+          error: 'El ID del almacén no es válido'
+        });
+      }
+    }
+
+    const data = await inventoryModel.getCylinderControl(warehouseId);
+
+    res.json({
+      success: true,
+      data
+    });
+  } catch (error) {
+    console.error('Error en getCylinderControl:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Error al obtener el control de balones'
+    });
+  }
+};
+
+/**
  * Guardar cuadre de inventario
  */
 const saveReconciliation = async (req, res) => {
@@ -887,6 +921,7 @@ module.exports = {
   getTransfers,
   previewAdjustment,
   getStockForReconciliation,
+  getCylinderControl,
   saveReconciliation,
   getReconciliationHistory,
   getEmptyContainerStock,

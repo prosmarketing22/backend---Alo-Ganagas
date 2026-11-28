@@ -65,6 +65,7 @@ const registerMovement = async (data, client = pool) => {
     order_id,
     related_customer_id,
     description,
+    reward_origin,
     userId
   } = data;
 
@@ -75,11 +76,14 @@ const registerMovement = async (data, client = pool) => {
   const newBalance = previousBalance + amount;
 
   // Registrar movimiento
+  // reward_origin solo aplica a ajustes manuales (origen elegido por Gerencia:
+  // AJUSTE | PROMOCIONAL | FIDELIDAD); en los bonos automáticos se deriva del tipo.
   const movQuery = `
     INSERT INTO ganagas_movements (
       customer_id, bonus_type, amount, previous_balance, new_balance,
-      order_id, related_customer_id, description, status, user_id_register
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9)
+      order_id, related_customer_id, description, status, user_id_register,
+      reward_origin
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10)
     RETURNING *
   `;
   const movResult = await client.query(movQuery, [
@@ -91,7 +95,8 @@ const registerMovement = async (data, client = pool) => {
     order_id || null,
     related_customer_id || null,
     description,
-    userId
+    userId,
+    bonus_type === 'AJUSTE_MANUAL' ? (reward_origin || null) : null
   ]);
 
   // Actualizar saldo del cliente
