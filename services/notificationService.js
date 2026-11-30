@@ -294,6 +294,45 @@ const notifyOrderAssigned = async (order) => {
 };
 
 /**
+ * Avisar al repartidor que Gerencia/Base le asignó un pedido (push FCM + WebSocket),
+ * para que lo vea al instante en "Mis Entregas" y, si es programado, en su agenda.
+ * @param {Object} order - Pedido asignado (id, order_number, customer_id, deliverer_id, scheduled_at)
+ */
+const notifyDelivererAssigned = async (order) => {
+  try {
+    if (!order?.deliverer_id) return null;
+
+    const infoResult = await pool.query(
+      `SELECT u.full_name AS customer_name
+         FROM customers c
+         JOIN users u ON u.id = c.user_id
+        WHERE c.id = $1`,
+      [order.customer_id]
+    );
+    const customerName = infoResult.rows[0]?.customer_name || 'Cliente';
+    const address = order.delivery_address ? ` - ${order.delivery_address}` : '';
+
+    const scheduledText = order.scheduled_at
+      ? customerServiceModel.formatScheduledShort(order.scheduled_at)
+      : null;
+
+    return await create({
+      user_id: order.deliverer_id,
+      title: scheduledText ? 'Pedido Programado Asignado' : 'Nuevo Pedido Asignado',
+      message: scheduledText
+        ? `Se te asignó el pedido ${order.order_number} para entregar el ${scheduledText}. Cliente: ${customerName}${address}`
+        : `Se te asignó el pedido ${order.order_number}. Cliente: ${customerName}${address}`,
+      notification_type: 'PEDIDO',
+      reference_id: order.id,
+      reference_type: 'order'
+    });
+  } catch (error) {
+    console.error('Error en notifyDelivererAssigned:', error);
+    return null;
+  }
+};
+
+/**
  * Notificar llegada del repartidor al cliente
  * Envia notificacion visual y sonora en tiempo real
  * @param {Object} order - Datos del pedido con customer_user_id
@@ -593,6 +632,7 @@ module.exports = {
   create,
   notifyArrival,
   notifyOrderAssigned,
+  notifyDelivererAssigned,
   notifyNewOrderToStaff,
   notifyNewMaintenanceRequestToStaff,
   notifyMaintenanceArrival

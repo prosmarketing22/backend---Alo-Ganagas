@@ -374,7 +374,9 @@ const create = async (data, userId) => {
     use_ganagas_balance = false,
     ganagas_amount = 0,
     details,
-    voucher_path = null
+    voucher_path = null,
+    // "Programar Pedido" desde Gerencia/Base (Date ya validado contra el horario); null = inmediato
+    scheduled_at = null
   } = data;
 
   let notes = data.notes || null;
@@ -552,8 +554,8 @@ const create = async (data, userId) => {
         subtotal, discount, ganagas_balance_used, total,
         payment_method, is_credit, notes, voucher_path,
         order_datetime, confirmation_datetime, date_time_register,
-        status, user_id_register
-      ) VALUES ($1, $2, 'CONFIRMADO', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), NOW(), NOW(), 1, $15)
+        status, user_id_register, scheduled_at
+      ) VALUES ($1, $2, 'CONFIRMADO', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), NOW(), NOW(), 1, $15, $16)
       RETURNING *
     `;
     const orderResult = await client.query(orderQuery, [
@@ -571,7 +573,8 @@ const create = async (data, userId) => {
       isCredit,
       notes || null,
       voucher_path,
-      userId
+      userId,
+      scheduled_at || null
     ]);
 
     const order = orderResult.rows[0];
@@ -998,6 +1001,13 @@ const assign = async (id, delivererId, userId) => {
   notificationService.notifyOrderAssigned(assignedOrder).catch(err => {
     console.error('Error notificando asignacion de repartidor al cliente:', err);
   });
+
+  // Avisar al repartidor (si otro usuario se lo asignó) para que aparezca en su app al instante
+  if (Number(delivererId) !== Number(userId)) {
+    notificationService.notifyDelivererAssigned(assignedOrder).catch(err => {
+      console.error('Error notificando asignacion al repartidor:', err);
+    });
+  }
 
   return assignedOrder;
 };
@@ -2946,6 +2956,7 @@ const getByDelivererWithPreregistration = async (delivererId, status = null) => 
       c.risk_reason AS customer_risk_reason,
       pu.full_name AS payment_preregistered_by_name,
       eu.full_name AS exchange_preregistered_by_name,
+      ${ORDER_ORIGIN_COLUMNS},
       COALESCE(
         (SELECT json_agg(json_build_object(
           'id', od.id,
@@ -2989,6 +3000,7 @@ const getByDelivererWithPreregistration = async (delivererId, status = null) => 
     JOIN users u ON c.user_id = u.id
     LEFT JOIN users pu ON o.payment_preregistered_by = pu.id
     LEFT JOIN users eu ON o.exchange_preregistered_by = eu.id
+    ${ORDER_ORIGIN_JOIN}
     ${whereClause}
     ORDER BY
       CASE WHEN o.order_status = 'ENTREGADO' THEN 1 ELSE 0 END,
@@ -3180,6 +3192,7 @@ const getAvailableForSelfAssign = async () => {
       c.credit_limit,
       c.payment_behavior AS customer_payment_behavior,
       c.risk_reason AS customer_risk_reason,
+      ${ORDER_ORIGIN_COLUMNS},
       COALESCE(
         (SELECT json_agg(json_build_object(
           'id', od.id,
@@ -3205,6 +3218,7 @@ const getAvailableForSelfAssign = async () => {
     FROM orders o
     JOIN customers c ON o.customer_id = c.id
     JOIN users u ON c.user_id = u.id
+    ${ORDER_ORIGIN_JOIN}
     WHERE o.order_status = 'CONFIRMADO'
       AND o.deliverer_id IS NULL
       AND o.status = 1

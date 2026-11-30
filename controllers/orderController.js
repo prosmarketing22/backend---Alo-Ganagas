@@ -1,4 +1,5 @@
 const orderModel = require('../models/orderModel');
+const customerServiceModel = require('../models/customerServiceModel');
 const salesHistoryModel = require('../models/salesHistoryModel');
 const path = require('path');
 const s3Service = require('../services/s3Service');
@@ -59,8 +60,28 @@ const getById = async (req, res) => {
 const create = async (req, res) => {
   try {
     const userId = req.user?.id;
-    const order = await orderModel.create(req.body, userId);
-    res.status(201).json({ success: true, data: order, message: 'Pedido creado exitosamente' });
+
+    // "Programar Pedido" (Gerencia/Base): "YYYY-MM-DDTHH:MM" en hora de Lima,
+    // dentro del horario de atención. Sin fecha = Pedido Inmediato.
+    let scheduledAt = null;
+    if (req.body?.scheduled_at) {
+      const settings = await customerServiceModel.getSettings();
+      const validation = customerServiceModel.validateScheduledAt(
+        { ...settings, max_days_ahead: customerServiceModel.MAX_DAYS_AHEAD_LIMIT },
+        req.body.scheduled_at
+      );
+      if (!validation.ok) {
+        return res.status(400).json({ success: false, message: validation.message });
+      }
+      scheduledAt = validation.date;
+    }
+
+    const order = await orderModel.create({ ...req.body, scheduled_at: scheduledAt }, userId);
+    res.status(201).json({
+      success: true,
+      data: order,
+      message: scheduledAt ? 'Pedido programado exitosamente' : 'Pedido creado exitosamente'
+    });
   } catch (error) {
     console.error('Error en create order:', error);
     res.status(400).json({ success: false, message: error.message });

@@ -164,13 +164,14 @@ const OPERATION_SELECT = `
          o.credit_transaction_id, o.debt_before::float AS debt_before, o.debt_after::float AS debt_after,
          o.balloons_returned, o.bidons_returned, o.balloons_before, o.balloons_after,
          o.bidons_before, o.bidons_after, o.warehouse_id, w.name AS warehouse_name,
-         o.notes, o.date_time_registration,
+         o.notes, o.date_time_registration, o.user_id_registration,
          u.full_name AS customer_name, u.phone AS customer_phone, c.address AS customer_address, c.district AS customer_district,
-         col.full_name AS collected_by_name
+         col.full_name AS collected_by_name, reg.full_name AS registered_by_name
   FROM customer_collection_operations o
   JOIN customers c ON c.id = o.customer_id
   JOIN users u ON u.id = c.user_id
   JOIN users col ON col.id = o.collected_by
+  LEFT JOIN users reg ON reg.id = o.user_id_registration
   LEFT JOIN warehouses w ON w.id = o.warehouse_id
 `;
 
@@ -179,24 +180,119 @@ const getOperationById = async (id, db = pool) => {
   return rows[0] || null;
 };
 
-/** Operaciones registradas por el repartidor (pestaña "Pagados"). */
+/**
+ * Cobros y devoluciones registrados por OTROS flujos (sin operación CD-): cobro de crédito anterior,
+ * cobro de deuda o devolución automática al entregar un pedido. Mismas fuentes y criterios que el
+ * reporte de Gerencia (getReport) y la caja, excluyendo lo que ya pertenece a una operación CD-.
+ * Se agrupa por cliente + instante de la transacción (NOW() es el mismo dentro de una transacción),
+ * así el cobro y la devolución hechos en el mismo registro salen juntos y nada se repite.
+ * $1 = usuario, $2 = días hacia atrás (incluye hoy).
+ */
+const LEGACY_ACTIVITY_SQL = `
+  WITH legacy_moves AS (
+    SELECT t.customer_id, t.collection_date AS moved_at, t.id AS tx_id, t.amount, t.payment_method,
+           t.previous_debt, t.new_debt, t.order_id, NULL::varchar AS container_type, 0 AS quantity, NULL::text AS notes
+    FROM customer_credit_transactions t
+    WHERE t.transaction_type = 'ABONO' AND t.origin IN ('PAGO_TOTAL', 'PAGO_PARCIAL') AND t.status = 'active'
+      AND t.collection_operation_id IS NULL AND t.collected_by = $1
+      AND (t.collection_date AT TIME ZONE '${LIMA_TZ}')::date >= (NOW() AT TIME ZONE '${LIMA_TZ}')::date - ($2::int - 1)
+    UNION ALL
+    SELECT r.customer_id, r.date_time_registration, NULL, NULL, NULL, NULL, NULL, NULL,
+           l.container_type, r.quantity_returned, r.notes
+    FROM customer_loan_returns r
+    JOIN customer_loans l ON l.id = r.customer_loan_id
+    WHERE r.status = 'active' AND l.debt_type = 'NOS_DEBEN'
+      AND r.collection_operation_id IS NULL AND r.returned_by = $1
+      AND (r.date_time_registration AT TIME ZONE '${LIMA_TZ}')::date >= (NOW() AT TIME ZONE '${LIMA_TZ}')::date - ($2::int - 1)
+  ),
+  legacy AS (
+    SELECT customer_id, moved_at,
+           MIN(tx_id) AS credit_transaction_id,
+           COALESCE(SUM(amount), 0)::float AS amount,
+           MAX(payment_method) AS payment_method,
+           MAX(previous_debt)::float AS debt_before,
+           MIN(new_debt)::float AS debt_after,
+           MAX(order_id) AS order_id,
+           COALESCE(SUM(quantity) FILTER (WHERE container_type = 'BALON_GAS'), 0)::int AS balloons_returned,
+           COALESCE(SUM(quantity) FILTER (WHERE container_type = 'BIDON_AGUA'), 0)::int AS bidons_returned,
+           COALESCE(BOOL_OR(notes ILIKE '%entrega%'), FALSE) AS returned_on_delivery
+    FROM legacy_moves
+    GROUP BY customer_id, moved_at
+  )
+  SELECT lg.*, ord.order_number,
+         u.full_name AS customer_name, u.phone AS customer_phone, c.address AS customer_address, c.district AS customer_district
+  FROM legacy lg
+  JOIN customers c ON c.id = lg.customer_id
+  JOIN users u ON u.id = c.user_id
+  LEFT JOIN orders ord ON ord.id = lg.order_id
+`;
+
+const legacyOriginLabel = (row) => {
+  if (row.amount > 0) return row.order_id ? 'Cobro en entrega' : 'Cobro de crédito';
+  return row.returned_on_delivery ? 'Devolución en entrega' : 'Devolución de envases';
+};
+
+/**
+ * Pestaña "Pagados" del repartidor: operaciones CD- + cobros y devoluciones de los otros flujos,
+ * con la misma forma. En los registros de otros flujos el saldo de envases antes/después no existe
+ * (balloons_after/bidons_after = null) y la deuda después solo se conoce si hubo cobro.
+ */
 const listMyOperations = async (userId, days = 7) => {
   const span = Math.min(Math.max(parseInt(days, 10) || 7, 1), 60);
-  const { rows } = await pool.query(`
-    ${OPERATION_SELECT}
-    WHERE o.collected_by = $1 AND o.status = 'active'
-      AND (o.date_time_registration AT TIME ZONE '${LIMA_TZ}')::date >= (NOW() AT TIME ZONE '${LIMA_TZ}')::date - ($2::int - 1)
-    ORDER BY o.date_time_registration DESC
-    LIMIT 200
-  `, [userId, span]);
-  return rows;
+  const [operations, legacy] = await Promise.all([
+    pool.query(`
+      ${OPERATION_SELECT}
+      WHERE o.collected_by = $1 AND o.status = 'active'
+        AND (o.date_time_registration AT TIME ZONE '${LIMA_TZ}')::date >= (NOW() AT TIME ZONE '${LIMA_TZ}')::date - ($2::int - 1)
+    `, [userId, span]),
+    pool.query(LEGACY_ACTIVITY_SQL, [userId, span])
+  ]);
+
+  const rows = [
+    ...operations.rows.map((op) => ({ ...op, source: 'OPERATION', origin_label: null, order_number: null })),
+    ...legacy.rows.map((row) => ({
+      source: 'LEGACY',
+      id: `L-${row.customer_id}-${new Date(row.moved_at).getTime()}`,
+      operation_number: null,
+      origin_label: legacyOriginLabel(row),
+      order_number: row.order_number || null,
+      customer_id: row.customer_id,
+      collected_by: userId,
+      amount: row.amount,
+      payment_method: row.amount > 0 ? row.payment_method : null,
+      credit_transaction_id: row.credit_transaction_id,
+      debt_before: row.amount > 0 ? row.debt_before : null,
+      debt_after: row.amount > 0 ? row.debt_after : null,
+      balloons_returned: row.balloons_returned,
+      bidons_returned: row.bidons_returned,
+      balloons_after: null,
+      bidons_after: null,
+      date_time_registration: row.moved_at,
+      customer_name: row.customer_name,
+      customer_phone: row.customer_phone,
+      customer_address: row.customer_address,
+      customer_district: row.customer_district
+    }))
+  ];
+
+  rows.sort((a, b) => new Date(b.date_time_registration) - new Date(a.date_time_registration));
+  return rows.slice(0, 200);
 };
 
 // ============================================================
 // Registro de la operación (todo o nada)
 // ============================================================
 
-const validatePayment = async (input, amount, voucherPaths) => {
+/**
+ * El repartidor siempre adjunta el comprobante de lo que no es efectivo. Gerencia y Base
+ * registran pagos que a veces ya validaron por otro medio: para ellos solo es obligatoria
+ * la foto del vale FISE (misma regla que tenía su formulario de pago).
+ */
+const needsVoucher = (method, strictVouchers) => (strictVouchers
+  ? !VOUCHER_EXEMPT.includes(method)
+  : FISE_METHODS.includes(method));
+
+const validatePayment = async (input, amount, voucherPaths, { strictVouchers = true } = {}) => {
   if (amount <= 0) return null;
   const allowed = await getAllowedMethods();
   const method = String(input.payment_method || '').toUpperCase();
@@ -210,7 +306,7 @@ const validatePayment = async (input, amount, voucherPaths) => {
       makeError: (message) => httpError(400, message)
     });
     for (const d of clean) {
-      if (!VOUCHER_EXEMPT.includes(d.method) && !voucherPaths[d.method]) {
+      if (needsVoucher(d.method, strictVouchers) && !voucherPaths[d.method]) {
         throw httpError(400, `Adjunta el comprobante del pago con ${d.method}`);
       }
     }
@@ -223,7 +319,7 @@ const validatePayment = async (input, amount, voucherPaths) => {
   }
 
   if (!allowed.includes(method)) throw httpError(400, 'Selecciona un método de pago válido');
-  if (!VOUCHER_EXEMPT.includes(method) && !voucherPaths[method]) throw httpError(400, `Adjunta el comprobante del pago con ${method}`);
+  if (needsVoucher(method, strictVouchers) && !voucherPaths[method]) throw httpError(400, `Adjunta el comprobante del pago con ${method}`);
   let fiseDni = null;
   if (FISE_METHODS.includes(method)) {
     fiseDni = String(input.fise_dni || '').replace(/\D/g, '');
@@ -233,13 +329,33 @@ const validatePayment = async (input, amount, voucherPaths) => {
 };
 
 /**
+ * Repartidor activo al que Gerencia/Base atribuye el cobro o el recojo.
+ * Su caja recibe el dinero (misma regla que el formulario de pago de Gerencia).
+ */
+const resolveStaffCollector = async (input, amount, actorId) => {
+  const requested = toInt(input.collected_by);
+  if (!requested) {
+    if (amount > 0) throw httpError(400, 'Selecciona el repartidor que recibió el pago');
+    return actorId; // solo envases recibidos en oficina: queda a nombre de quien registra
+  }
+  const { rows } = await pool.query(`
+    SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id
+    WHERE u.id = $1 AND r.code = 'REPARTIDOR' AND u.status = 'active'
+  `, [requested]);
+  if (!rows[0]) throw httpError(400, 'El repartidor seleccionado no existe o está inactivo');
+  return requested;
+};
+
+/**
  * Registra cobro y/o devolución de envases en una sola transacción.
  * @param {Object} input  customer_id, request_key, amount, payment_method, mixed_payment_details, fise_dni,
  *                        balloons_returned, bidons_returned, warehouse_id, notes
- * @param {Object} actor  usuario autenticado (repartidor)
+ *                        (Gerencia/Base además: collected_by, payment_behavior)
+ * @param {Object} actor  usuario autenticado (repartidor, o Gerencia/Base con staff = true)
  * @param {Object} voucherPaths  { METODO: '/uploads/...' } comprobantes ya subidos
+ * @param {Object} options.staff  Gerencia/Base registran a nombre del repartidor que cobró o recogió
  */
-const registerOperation = async (input, actor, voucherPaths = {}) => {
+const registerOperation = async (input, actor, voucherPaths = {}, { staff = false } = {}) => {
   const userId = actor.id;
   const customerId = toInt(input.customer_id);
   if (!customerId) throw httpError(400, 'Selecciona un cliente');
@@ -255,7 +371,12 @@ const registerOperation = async (input, actor, voucherPaths = {}) => {
     throw httpError(400, 'No hay nada que registrar: indica un monto a cobrar o envases recibidos');
   }
   const notes = typeof input.notes === 'string' ? input.notes.trim().slice(0, 500) || null : null;
-  const payment = await validatePayment(input, amount, voucherPaths);
+  const payment = await validatePayment(input, amount, voucherPaths, { strictVouchers: !staff });
+  // Quién cobró / recogió (su caja recibe el dinero). El repartidor siempre es él mismo.
+  const collectorId = staff ? await resolveStaffCollector(input, amount, userId) : userId;
+  const paymentBehavior = staff && typeof input.payment_behavior === 'string' && input.payment_behavior
+    ? input.payment_behavior.toUpperCase()
+    : undefined;
 
   const client = await pool.connect();
   let operationId;
@@ -310,11 +431,12 @@ const registerOperation = async (input, actor, voucherPaths = {}) => {
     // 5. Dinero: exige caja abierta (regla única de cobranzas) y respeta asignaciones de cobro
     let cashRegisterId = null;
     let assignmentId = null;
+    let otherAssignment = null;
     if (amount > 0) {
       cashRegisterId = await cashRegisterModel.requireOpenRegisterForCollection(
-        userId,
+        collectorId,
         client,
-        'Tu caja está cerrada. Ábrela para registrar el cobro (las devoluciones de envases sí puedes registrarlas sin cobrar).'
+        staff ? null : 'Tu caja está cerrada. Ábrela para registrar el cobro (las devoluciones de envases sí puedes registrarlas sin cobrar).'
       );
       const { rows: asg } = await client.query(`
         SELECT a.id, a.assigned_to, u.full_name
@@ -325,10 +447,13 @@ const registerOperation = async (input, actor, voucherPaths = {}) => {
         ORDER BY a.assigned_at DESC
         LIMIT 1
       `, [customerId]);
-      if (asg[0] && asg[0].assigned_to !== userId) {
-        throw httpError(409, `El cobro de este cliente está asignado a ${asg[0].full_name}`);
+      if (asg[0] && asg[0].assigned_to !== collectorId) {
+        // El repartidor no cobra lo asignado a otro; Gerencia y Base sí pueden hacerlo
+        if (!staff) throw httpError(409, `El cobro de este cliente está asignado a ${asg[0].full_name}`);
+        otherAssignment = asg[0];
+      } else {
+        assignmentId = asg[0]?.id || null;
       }
-      assignmentId = asg[0]?.id || null;
     }
 
     // 6. Encabezado de la operación
@@ -338,12 +463,12 @@ const registerOperation = async (input, actor, voucherPaths = {}) => {
         mixed_payment_details, voucher_path, fise_dni, debt_before, debt_after,
         balloons_returned, bidons_returned, balloons_before, balloons_after, bidons_before, bidons_after,
         warehouse_id, assignment_id, notes, user_id_registration
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13, $13, $14, $14, $15, $16, $17, $3)
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13, $13, $14, $14, $15, $16, $17, $18)
       RETURNING id, operation_number
     `, [
-      requestKey, customerId, userId, cashRegisterId, amount, payment?.method || null,
+      requestKey, customerId, collectorId, cashRegisterId, amount, payment?.method || null,
       payment?.mixed ? JSON.stringify(payment.mixed) : null, payment?.voucherPath || null, payment?.fiseDni || null,
-      debtBefore, balloons, bidons, totals.BALON_GAS, totals.BIDON_AGUA, warehouseId, assignmentId, notes
+      debtBefore, balloons, bidons, totals.BALON_GAS, totals.BIDON_AGUA, warehouseId, assignmentId, notes, userId
     ]);
     const op = opRows[0];
     operationId = op.id;
@@ -363,8 +488,9 @@ const registerOperation = async (input, actor, voucherPaths = {}) => {
         payment_method: payment.method,
         voucher_path: payment.voucherPath,
         description,
-        collected_by: userId,
+        collected_by: collectorId,
         user_id: userId,
+        payment_behavior: paymentBehavior,
         actor
       }, client);
       creditTransactionId = credit.id;
@@ -383,6 +509,14 @@ const registerOperation = async (input, actor, voucherPaths = {}) => {
           WHERE id = $1
         `, [assignmentId, amount, credit.id, `Operación ${op.operation_number}`]);
       }
+      // Gerencia/Base cobró toda la deuda de un cliente asignado a otro repartidor: ya no queda nada que cobrar
+      if (otherAssignment && debtAfter <= 0) {
+        await client.query(`
+          UPDATE credit_collection_assignments
+          SET status = 'CANCELADO', notes = $2
+          WHERE id = $1 AND status = 'PENDIENTE'
+        `, [otherAssignment.id, `Deuda cobrada desde Gerencia/Base (${op.operation_number})`]);
+      }
     }
 
     // 8. Envases: balones y bidones por separado (cada uno con su propio movimiento)
@@ -395,7 +529,7 @@ const registerOperation = async (input, actor, voucherPaths = {}) => {
           containerType: type,
           quantity: qty,
           warehouseId,
-          returnedBy: userId,
+          returnedBy: collectorId,
           userId,
           notes: returnNote,
           collectionOperationId: op.id
@@ -564,6 +698,9 @@ const getReport = async (filters = {}) => {
 };
 
 module.exports = {
+  PENDING_LOANS_CTE,
+  getAllowedMethods,
+  legacyOriginLabel,
   listCustomers,
   getCustomerForCollection,
   listMyOperations,

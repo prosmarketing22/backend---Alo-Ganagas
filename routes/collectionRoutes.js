@@ -28,4 +28,11 @@ router.post('/', verificarRoles('REPARTIDOR'), upload.any(), controller.register
 // ---------- Gerencia y Base: reporte de cobros y devoluciones ----------
 router.get('/report', verificarRoles('GERENTE', 'BASE'), controller.getReport);
 
+// ---------- Gerencia y Base: créditos y cobros unificados ----------
+router.get('/staff/customers', verificarRoles('GERENTE', 'BASE'), controller.staffListCustomers);
+router.get('/staff/customers/:customerId', verificarRoles('GERENTE', 'BASE'), controller.staffGetCustomer);
+router.get('/staff/customers/:customerId/history', verificarRoles('GERENTE', 'BASE'), controller.staffGetHistory);
+router.get('/staff/operations', verificarRoles('GERENTE', 'BASE'), controller.staffListOperations);
+router.post('/staff', verificarRoles('GERENTE', 'BASE'), upload.any(), controller.staffRegister);
+
 module.exports = router;

@@ -309,6 +309,7 @@ const getById = async (id) => {
           'customer_id', cct.customer_id,
           'customer_name', cust_user.full_name,
           'customer_phone', cust_user.phone,
+          'customer_address', cust.address,
           'amount', cct.amount,
           'payment_method', cct.payment_method,
           'origin', cct.origin,
