@@ -12,7 +12,8 @@ const ORDER_ORIGIN_JOIN = `
   LEFT JOIN roles origin_role ON origin_role.id = origin_user.role_id
 `;
 
-const ORDER_ORIGIN_COLUMNS = `
+/** Expresión del origen (sin alias), para usarla también en filtros WHERE */
+const ORDER_ORIGIN_SQL = `
   CASE
     WHEN o.user_id_register IS NULL OR origin_user.id IS NULL THEN 'DESCONOCIDO'
     WHEN o.user_id_register = c.user_id OR UPPER(origin_role.name) = 'CLIENTE' THEN 'CLIENTE'
@@ -20,9 +21,12 @@ const ORDER_ORIGIN_COLUMNS = `
     WHEN UPPER(origin_role.name) = 'BASE' THEN 'BASE'
     WHEN UPPER(origin_role.name) = 'REPARTIDOR' THEN 'REPARTIDOR'
     ELSE 'DESCONOCIDO'
-  END AS order_origin,
+  END`;
+
+const ORDER_ORIGIN_COLUMNS = `
+  ${ORDER_ORIGIN_SQL} AS order_origin,
   origin_user.full_name AS created_by_name,
   COALESCE(o.date_time_register, o.order_datetime) AS created_at
 `;
 
-module.exports = { ORDER_ORIGIN_JOIN, ORDER_ORIGIN_COLUMNS };
+module.exports = { ORDER_ORIGIN_JOIN, ORDER_ORIGIN_COLUMNS, ORDER_ORIGIN_SQL };

@@ -1,4 +1,5 @@
 const repartidorModel = require('../models/repartidorModel');
+const deliveryHistoryModel = require('../models/deliveryHistoryModel');
 
 /**
  * Obtener resumen del día del repartidor
@@ -231,6 +232,37 @@ const selfAssignSchedule = async (req, res) => {
   }
 };
 
+/**
+ * Historial de pedidos del repartidor (solo lectura).
+ * GET /api/repartidor/delivery-history?scope=mine|all&search=&order_status=&payment_method=
+ *     &origin=&product_id=&deliverer_id=&date_from=&date_to=&page=&limit=
+ * "mine" = pedidos atendidos por el repartidor autenticado; "all" = de todos los repartidores.
+ * Devuelve solo columnas operativas (sin deuda, crédito, montos cobrados ni comprobantes).
+ */
+const getDeliveryHistory = async (req, res) => {
+  try {
+    const result = await deliveryHistoryModel.getHistory(req.query, req.user.id);
+    res.json({ success: true, ...result });
+  } catch (error) {
+    console.error('Error en getDeliveryHistory:', error);
+    res.status(500).json({ success: false, message: 'No se pudo cargar el historial de pedidos' });
+  }
+};
+
+/**
+ * Opciones de filtros del historial: repartidores y productos.
+ * GET /api/repartidor/delivery-history/options
+ */
+const getDeliveryHistoryOptions = async (req, res) => {
+  try {
+    const options = await deliveryHistoryModel.getFilterOptions();
+    res.json({ success: true, data: { ...options, me: req.user.id } });
+  } catch (error) {
+    console.error('Error en getDeliveryHistoryOptions:', error);
+    res.status(500).json({ success: false, message: 'No se pudieron cargar los filtros' });
+  }
+};
+
 module.exports = {
   getSummary,
   getPendingLoans,
@@ -242,5 +274,7 @@ module.exports = {
   startService,
   completeService,
   getAvailableSchedules,
-  selfAssignSchedule
+  selfAssignSchedule,
+  getDeliveryHistory,
+  getDeliveryHistoryOptions
 };

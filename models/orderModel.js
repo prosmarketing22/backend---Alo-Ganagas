@@ -2972,7 +2972,10 @@ const getByDelivererWithPreregistration = async (delivererId, status = null) => 
           'includes_container', od.includes_container,
           'container_price', od.container_price,
           'container_subtotal', od.container_subtotal,
-          'warehouse_id', od.warehouse_id
+          'warehouse_id', od.warehouse_id,
+          -- Vacíos registrados al confirmar la entrega (historial del repartidor)
+          'empty_received', COALESCE(od.empty_received, 0),
+          'extra_returned', COALESCE(od.extra_returned, 0)
         ))
         FROM order_details od
         JOIN products p ON od.product_id = p.id

@@ -30,6 +30,16 @@ router.use(authMiddleware);
 router.get('/summary', repartidorController.getSummary);
 
 // ========================================
+// HISTORIAL DE PEDIDOS (solo lectura)
+// ========================================
+
+// Mis entregas / Todas las entregas, con búsqueda universal y filtros
+router.get('/delivery-history', verificarRoles('REPARTIDOR'), repartidorController.getDeliveryHistory);
+
+// Opciones de filtros (repartidores y productos)
+router.get('/delivery-history/options', verificarRoles('REPARTIDOR'), repartidorController.getDeliveryHistoryOptions);
+
+// ========================================
 // GESTIÓN DE PRÉSTAMOS (ENVASES)
 // ========================================
 
