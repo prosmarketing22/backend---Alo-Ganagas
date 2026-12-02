@@ -23,6 +23,9 @@ router.use(authMiddleware);
 router.get('/customers', verificarRoles('REPARTIDOR'), controller.listCustomers);
 router.get('/customers/:customerId', verificarRoles('REPARTIDOR'), controller.getCustomer);
 router.get('/mine', verificarRoles('REPARTIDOR'), controller.listMine);
+// Historial de Cobros: los repartidores consultan sus cobros y los de sus compañeros (solo lectura)
+router.get('/history', verificarRoles('REPARTIDOR'), controller.listHistory);
+router.get('/history/options', verificarRoles('REPARTIDOR'), controller.getHistoryOptions);
 router.post('/', verificarRoles('REPARTIDOR'), upload.any(), controller.register);
 
 // ---------- Gerencia y Base: reporte de cobros y devoluciones ----------

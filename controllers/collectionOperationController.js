@@ -1,6 +1,7 @@
 const path = require('path');
 const collectionOperationModel = require('../models/collectionOperationModel');
 const collectionStaffModel = require('../models/collectionStaffModel');
+const collectionHistoryModel = require('../models/collectionHistoryModel');
 const s3Service = require('../services/s3Service');
 const socketService = require('../services/socketService');
 const pool = require('../config/db');
@@ -52,6 +53,21 @@ const getCustomer = handle('getCustomer', async (req, res) => {
 const listMine = handle('listMine', async (req, res) => {
   const data = await collectionOperationModel.listMyOperations(req.user.id, req.query.days);
   res.json({ success: true, data });
+});
+
+/**
+ * Historial de Cobros (repartidor, solo lectura): "Mis cobros" o "Todos los cobros".
+ * GET /api/collections/history?scope=mine|all&search=&date_from=&date_to=&user_id=&payment_method=&status=&page=&limit=
+ */
+const listHistory = handle('listCollectionHistory', async (req, res) => {
+  const result = await collectionHistoryModel.getHistory(req.query, req.user.id);
+  res.json({ success: true, ...result });
+});
+
+/** GET /api/collections/history/options: repartidores y métodos para los filtros */
+const getHistoryOptions = handle('getCollectionHistoryOptions', async (req, res) => {
+  const data = await collectionHistoryModel.getFilterOptions();
+  res.json({ success: true, data: { ...data, me: req.user.id } });
 });
 
 /** Comprobantes (campo voucher_<METODO>) → S3, igual que el cobro de créditos existente */
@@ -114,6 +130,8 @@ module.exports = {
   listCustomers,
   getCustomer,
   listMine,
+  listHistory,
+  getHistoryOptions,
   register,
   getReport,
   staffListCustomers,

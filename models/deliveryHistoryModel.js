@@ -1,4 +1,5 @@
 const pool = require('../config/db');
+const { normalizeSql, normalizeText } = require('../utils/textSearch');
 const { ORDER_ORIGIN_JOIN, ORDER_ORIGIN_SQL } = require('./sqlFragments/orderOrigin');
 
 /* ============================================================
@@ -48,16 +49,6 @@ const EFFECTIVE_PAYMENT_SQL = `
       THEN 'CREDITO'
     ELSE COALESCE(NULLIF(o.actual_payment_method, ''), o.payment_method::text)
   END`;
-
-/** Texto sin tildes y en minúsculas (búsqueda universal) */
-const normalizeSql = (expr) =>
-  `translate(lower(COALESCE(${expr}, '')), 'áéíóúüñàèìòùÁÉÍÓÚÜÑ', 'aeiouunaeiouaeiouun')`;
-
-const normalizeText = (value) =>
-  String(value || '')
-    .normalize('NFD')
-    .replace(/[̀-ͯ]/g, '')
-    .toLowerCase();
 
 /** Pedido + cliente + repartidor en un solo texto donde buscar cada palabra */
 const SEARCH_HAYSTACK_SQL = normalizeSql(`concat_ws(' ',

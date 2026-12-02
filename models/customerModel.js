@@ -7,8 +7,21 @@ const {
   DEFAULT_CREDIT_DAYS,
   getPaymentCondition
 } = require('../utils/customerConstants');
+const { normalizeSql, searchTerms } = require('../utils/textSearch');
 
 const { ACTIONS, SOURCES } = customerHistoryModel;
+
+/** Datos del cliente donde busca la búsqueda universal (teléfono también solo con dígitos) */
+const CUSTOMER_SEARCH_HAYSTACK_SQL = normalizeSql(`concat_ws(' ',
+  u.full_name,
+  u.email,
+  c.dni,
+  u.phone,
+  regexp_replace(COALESCE(u.phone, ''), '\\D', '', 'g'),
+  c.address,
+  c.district,
+  c.referral_code
+)`);
 
 /** Día de registro en hora de Lima (para filtros por rango de fechas) */
 const REGISTRATION_DAY_SQL = `(c.date_time_registration AT TIME ZONE 'America/Lima')::date`;
@@ -59,11 +72,12 @@ const buildListFilters = (filters) => {
   if (follow_up === 'stale') conditions.push(`${followUpRef} < NOW() - INTERVAL '30 days'`);
   if (follow_up === 'ok') conditions.push(`${followUpRef} >= NOW() - INTERVAL '30 days'`);
 
-  if (search) {
-    params.push(`%${search}%`);
-    const p = `$${params.length}`;
-    conditions.push(`(u.full_name ILIKE ${p} OR u.email ILIKE ${p} OR c.dni ILIKE ${p} OR u.phone ILIKE ${p} OR c.address ILIKE ${p} OR c.district ILIKE ${p} OR c.referral_code ILIKE ${p})`);
-  }
+  // Búsqueda universal: sin tildes ni mayúsculas ("maria" = "María") y cada
+  // palabra en cualquier campo y en cualquier orden ("esquivel maria").
+  searchTerms(search).forEach((term) => {
+    params.push(`%${term}%`);
+    conditions.push(`${CUSTOMER_SEARCH_HAYSTACK_SQL} LIKE $${params.length}`);
+  });
 
   return { where: `WHERE ${conditions.join(' AND ')}`, params };
 };

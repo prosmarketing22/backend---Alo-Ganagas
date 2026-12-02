@@ -4,6 +4,7 @@ const {
   getAllowedMethods,
   legacyOriginLabel
 } = require('./collectionOperationModel');
+const { COLLECTION_ACTIVITY_CTE } = require('./sqlFragments/collectionActivity');
 
 /**
  * CRÉDITOS Y COBROS — vista unificada de Gerencia y Base
@@ -355,11 +356,6 @@ const getCustomerHistory = async (customerId, { kind, page, limit } = {}) => {
 // Pagados: todo lo cobrado y recibido (operaciones CD- y registros de otros flujos)
 // ============================================================
 
-const dateRange = (column) => `
-  ($1::date IS NULL OR (${column} AT TIME ZONE '${LIMA_TZ}')::date >= $1::date)
-  AND ($2::date IS NULL OR (${column} AT TIME ZONE '${LIMA_TZ}')::date <= $2::date)
-`;
-
 const OPERATION_TYPES = {
   ALL: 'TRUE',
   MONEY: 'a.amount > 0',
@@ -368,61 +364,15 @@ const OPERATION_TYPES = {
 };
 
 /**
- * Filas de "Pagados" con la misma forma para las dos fuentes:
- *  - OPERATION: operación CD- (cobro y devolución unificados, del repartidor o de Gerencia/Base)
- *  - LEGACY: cobros y devoluciones de otros flujos (sin operación CD-), agrupados por cliente,
- *    usuario e instante de la transacción, igual que la pestaña Pagados del repartidor.
+ * Filas de "Pagados": operaciones CD- y cobros/devoluciones de otros flujos, con la misma forma
+ * (sqlFragments/collectionActivity, compartido con el Historial de Cobros del repartidor).
  * Parámetros: $1 desde, $2 hasta, $3 repartidor, $4 búsqueda (patrón ILIKE o NULL).
  */
 const OPERATIONS_CTE = (typeKey) => `
-  ops AS (
-    SELECT 'OPERATION'::text AS source, o.id::text AS ref, o.operation_number::text AS operation_number,
-           NULL::int AS order_id, o.customer_id, o.collected_by AS user_id, o.user_id_registration AS registered_by,
-           o.date_time_registration AS moved_at, o.amount::float AS amount, o.payment_method::text AS payment_method,
-           o.mixed_payment_details, o.debt_after::float AS debt_after,
-           o.balloons_returned, o.bidons_returned, o.balloons_after, o.bidons_after,
-           o.voucher_path::text AS voucher_path, o.notes::text AS notes, w.name::text AS warehouse_name,
-           FALSE AS returned_on_delivery
-    FROM customer_collection_operations o
-    LEFT JOIN warehouses w ON w.id = o.warehouse_id
-    WHERE o.status = 'active' AND ${dateRange('o.date_time_registration')}
-      AND ($3::int IS NULL OR o.collected_by = $3)
-  ),
-  legacy_moves AS (
-    SELECT t.customer_id, t.collection_date AS moved_at, t.collected_by AS user_id, t.user_id_registration AS registered_by,
-           t.amount, t.payment_method::text AS payment_method, t.new_debt, t.order_id, t.voucher_path::text AS voucher_path,
-           NULL::text AS container_type, 0 AS quantity, NULL::text AS notes
-    FROM customer_credit_transactions t
-    WHERE t.transaction_type = 'ABONO' AND t.origin IN ('PAGO_TOTAL', 'PAGO_PARCIAL') AND t.status = 'active'
-      AND t.collection_operation_id IS NULL AND ${dateRange('t.collection_date')}
-      AND ($3::int IS NULL OR t.collected_by = $3)
-    UNION ALL
-    SELECT r.customer_id, r.date_time_registration, r.returned_by, r.user_id_registration,
-           NULL, NULL, NULL, NULL, NULL, l.container_type::text, r.quantity_returned, r.notes::text
-    FROM customer_loan_returns r
-    JOIN customer_loans l ON l.id = r.customer_loan_id
-    WHERE r.status = 'active' AND l.debt_type = 'NOS_DEBEN'
-      AND r.collection_operation_id IS NULL AND ${dateRange('r.date_time_registration')}
-      AND ($3::int IS NULL OR r.returned_by = $3)
-  ),
-  legacy AS (
-    SELECT 'LEGACY'::text AS source,
-           'L-' || customer_id || '-' || COALESCE(user_id, 0) || '-' || FLOOR(EXTRACT(EPOCH FROM moved_at) * 1000000)::bigint AS ref,
-           NULL::text AS operation_number, MAX(order_id) AS order_id, customer_id, user_id,
-           MAX(registered_by) AS registered_by, moved_at,
-           COALESCE(SUM(amount), 0)::float AS amount, MAX(payment_method) AS payment_method, NULL::jsonb AS mixed_payment_details,
-           CASE WHEN COALESCE(SUM(amount), 0) > 0 THEN MIN(new_debt)::float END AS debt_after,
-           COALESCE(SUM(quantity) FILTER (WHERE container_type = 'BALON_GAS'), 0)::int AS balloons_returned,
-           COALESCE(SUM(quantity) FILTER (WHERE container_type = 'BIDON_AGUA'), 0)::int AS bidons_returned,
-           NULL::int AS balloons_after, NULL::int AS bidons_after,
-           MAX(voucher_path) AS voucher_path, MAX(notes) AS notes, NULL::text AS warehouse_name,
-           COALESCE(BOOL_OR(notes ILIKE '%entrega%'), FALSE) AS returned_on_delivery
-    FROM legacy_moves
-    GROUP BY customer_id, user_id, moved_at
-  ),
+  ${COLLECTION_ACTIVITY_CTE},
   filtered AS (
     SELECT a.*
-    FROM (SELECT * FROM ops UNION ALL SELECT * FROM legacy) a
+    FROM activity a
     JOIN customers c ON c.id = a.customer_id
     JOIN users cu ON cu.id = c.user_id
     WHERE ${OPERATION_TYPES[typeKey]}
