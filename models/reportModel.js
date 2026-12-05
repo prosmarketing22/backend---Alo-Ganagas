@@ -10,6 +10,7 @@ const {
   HABITUAL_PRICE,
   purchaseIntervalsSql
 } = require('./sqlFragments/completedPurchases');
+const { searchHaystackSql, customerSearchColumns, searchConditions } = require('../utils/textSearch');
 
 // ============================================================
 // REPORTES (Gerencia)
@@ -262,10 +263,13 @@ const getCreditsReport = async (filters) => {
     listParams.push(filters.transaction_type);
     listConditions.push(`t.transaction_type = $${listParams.length}`);
   }
-  if (filters.search) {
-    listParams.push(`%${filters.search}%`);
-    listConditions.push(`(u.full_name ILIKE ${listParams.length} OR o.order_number ILIKE ${listParams.length} OR gm.description ILIKE ${listParams.length})`);
-  }
+  // Búsqueda universal (sin tildes ni mayúsculas, palabras en cualquier orden), igual que Clientes
+  const addCreditParam = (value) => {
+    listParams.push(value);
+    return `$${listParams.length}`;
+  };
+  listConditions.push(...searchConditions(filters.search, addCreditParam,
+    searchHaystackSql(customerSearchColumns('u', 'c'), 'o.order_number', 't.description')));
   const limit = Math.min(Math.max(parseInt(filters.limit, 10) || 15, 1), 100);
   const page = Math.max(parseInt(filters.page, 10) || 1, 1);
 
@@ -393,10 +397,13 @@ const getWalletReport = async (filters) => {
   const listParams = [...params];
   if (filters.type === 'earned') listConditions.push('gm.amount > 0');
   if (filters.type === 'used') listConditions.push('gm.amount < 0');
-  if (filters.search) {
-    listParams.push(`%${filters.search}%`);
-    listConditions.push(`(u.full_name ILIKE $${listParams.length} OR o.order_number ILIKE $${listParams.length})`);
-  }
+  // Búsqueda universal (sin tildes ni mayúsculas, palabras en cualquier orden), igual que Clientes
+  const addWalletParam = (value) => {
+    listParams.push(value);
+    return `$${listParams.length}`;
+  };
+  listConditions.push(...searchConditions(filters.search, addWalletParam,
+    searchHaystackSql(customerSearchColumns('u', 'c'), 'o.order_number', 'gm.description')));
   const limit = exportAll ? WALLET_EXPORT_LIMIT : Math.min(Math.max(parseInt(filters.limit, 10) || 15, 1), 100);
   const page = exportAll ? 1 : Math.max(parseInt(filters.page, 10) || 1, 1);
 

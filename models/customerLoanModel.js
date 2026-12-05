@@ -1,5 +1,6 @@
 const pool = require('../config/db');
 const emptyContainerStock = require('./emptyContainerStockModel');
+const { searchHaystackSql, customerSearchColumns, searchConditions } = require('../utils/textSearch');
 
 const CONTAINER_TYPE_LABELS = {
   BALON_GAS: 'Balón de Gas',
@@ -332,10 +333,16 @@ const getGroupedByCustomer = async (filters = {}) => {
     params.push(debt_type);
   }
 
+  // Búsqueda universal (sin tildes ni mayúsculas, palabras en cualquier orden), igual que Clientes
   if (search) {
-    whereClause += ` AND (u.full_name ILIKE $${paramIndex} OR u.phone ILIKE $${paramIndex} OR c.address ILIKE $${paramIndex})`;
-    params.push(`%${search}%`);
-    paramIndex++;
+    const addParam = (value) => {
+      params.push(value);
+      return `$${paramIndex++}`;
+    };
+    const haystack = searchHaystackSql(customerSearchColumns('u', 'c'), 'c.reference');
+    searchConditions(search, addParam, haystack).forEach((condition) => {
+      whereClause += ` AND ${condition}`;
+    });
   }
 
   const customersQuery = `

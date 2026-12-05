@@ -7,6 +7,10 @@ const {
   canEditPaymentBehavior,
   PAYMENT_BEHAVIOR_LABELS
 } = require('../utils/customerConstants');
+const { searchHaystackSql, customerSearchColumns, searchConditions } = require('../utils/textSearch');
+
+/** Datos del cliente donde busca el listado de créditos (los del módulo Clientes + referencia) */
+const CREDIT_CUSTOMER_HAYSTACK_SQL = searchHaystackSql(customerSearchColumns('u', 'c'), 'c.reference');
 
 /**
  * Modelo para gestión de créditos de clientes
@@ -386,10 +390,15 @@ const getCustomersWithDebt = async (filters = {}) => {
     whereClause += ` AND (c.credit_limit > 0 OR c.pending_debt > 0)`;
   }
 
+  // Búsqueda universal (sin tildes ni mayúsculas, palabras en cualquier orden), igual que Clientes
   if (search) {
-    whereClause += ` AND (u.full_name ILIKE $${paramIndex} OR u.phone ILIKE $${paramIndex} OR u.email ILIKE $${paramIndex} OR c.address ILIKE $${paramIndex} OR c.reference ILIKE $${paramIndex})`;
-    params.push(`%${search}%`);
-    paramIndex++;
+    const addParam = (value) => {
+      params.push(value);
+      return `$${paramIndex++}`;
+    };
+    searchConditions(search, addParam, CREDIT_CUSTOMER_HAYSTACK_SQL).forEach((condition) => {
+      whereClause += ` AND ${condition}`;
+    });
   }
 
   // Count query

@@ -4,6 +4,7 @@ const customerCreditModel = require('./customerCreditModel');
 const paymentMethodConfigModel = require('./paymentMethodConfigModel');
 const containerReturnService = require('../services/containerReturnService');
 const { MIXED_METHOD, parseMixedPaymentDetails } = require('../utils/mixedPayment');
+const { searchHaystackSql, customerSearchColumns, searchConditions } = require('../utils/textSearch');
 
 /**
  * COBRO Y DEVOLUCIÓN UNIFICADOS (repartidor)
@@ -78,16 +79,20 @@ const CUSTOMER_FROM = `
   LEFT JOIN users asg_user ON asg_user.id = asg.assigned_to
 `;
 
+/** Datos del cliente donde buscan los cobros (los del módulo Clientes + referencia) */
+const COLLECTION_CUSTOMER_HAYSTACK_SQL = searchHaystackSql(customerSearchColumns('u', 'c'), 'c.reference');
+
 /** Clientes con algo pendiente: deuda en soles, balones vacíos o bidones vacíos. */
 const listCustomers = async ({ search, userId }) => {
   const params = [userId];
-  let searchSql = '';
-  const term = typeof search === 'string' ? search.trim().slice(0, 80) : '';
-  if (term) {
-    params.push(`%${term}%`);
-    searchSql = `AND (u.full_name ILIKE $2 OR u.phone ILIKE $2 OR c.address ILIKE $2 OR c.district ILIKE $2
-                      OR c.reference ILIKE $2 OR c.dni ILIKE $2)`;
-  }
+  const addParam = (value) => {
+    params.push(value);
+    return `$${params.length}`;
+  };
+  // Búsqueda universal (sin tildes ni mayúsculas, palabras en cualquier orden), igual que Clientes
+  const searchSql = searchConditions(search, addParam, COLLECTION_CUSTOMER_HAYSTACK_SQL)
+    .map((condition) => `AND ${condition}`)
+    .join(' ');
   const { rows } = await pool.query(`
     WITH ${PENDING_LOANS_CTE}
     SELECT ${CUSTOMER_COLUMNS}
@@ -227,8 +232,13 @@ const LEGACY_ACTIVITY_SQL = `
   LEFT JOIN orders ord ON ord.id = lg.order_id
 `;
 
+/** Origen de un registro de otros flujos; si cobró y recibió envases a la vez, lo dice junto */
 const legacyOriginLabel = (row) => {
-  if (row.amount > 0) return row.order_id ? 'Cobro en entrega' : 'Cobro de crédito';
+  const containers = (Number(row.balloons_returned) || 0) + (Number(row.bidons_returned) || 0);
+  if (row.amount > 0) {
+    const label = row.order_id ? 'Cobro en entrega' : 'Cobro de crédito';
+    return containers > 0 ? `${label} y devolución` : label;
+  }
   return row.returned_on_delivery ? 'Devolución en entrega' : 'Devolución de envases';
 };
 
@@ -698,6 +708,7 @@ const getReport = async (filters = {}) => {
 };
 
 module.exports = {
+  COLLECTION_CUSTOMER_HAYSTACK_SQL,
   PENDING_LOANS_CTE,
   getAllowedMethods,
   legacyOriginLabel,

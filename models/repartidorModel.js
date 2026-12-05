@@ -1,5 +1,6 @@
 const pool = require('../config/db');
 const containerReturnService = require('../services/containerReturnService');
+const { searchHaystackSql, customerSearchColumns, searchPatterns } = require('../utils/textSearch');
 
 /**
  * Obtener resumen diario del repartidor
@@ -136,13 +137,14 @@ const searchLoans = async (searchTerm) => {
     WHERE cl.status IN (1, 2)
       AND cl.debt_type = 'NOS_DEBEN'
       AND (cl.quantity - cl.quantity_returned) > 0
-      AND (u.full_name ILIKE $1 OR u.phone ILIKE $1)
+      AND ${searchHaystackSql(customerSearchColumns('u', 'c'), 'c.reference')} LIKE ALL ($1::text[])
     GROUP BY cl.customer_id, u.full_name, u.phone, c.address, c.reference,
              cl.container_type
     ORDER BY u.full_name, cl.container_type
   `;
 
-  const result = await pool.query(query, [`%${searchTerm}%`]);
+  // Búsqueda universal (sin tildes ni mayúsculas, palabras en cualquier orden), igual que Clientes
+  const result = await pool.query(query, [searchPatterns(searchTerm)]);
 
   const customerLoans = {};
 

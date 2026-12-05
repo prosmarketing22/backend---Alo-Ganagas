@@ -1,4 +1,5 @@
 const pool = require('../config/db');
+const { searchHaystackSql, customerSearchColumns, searchConditions } = require('../utils/textSearch');
 
 /**
  * MAINTENANCE REQUESTS (Solicitudes de mantenimiento)
@@ -40,10 +41,16 @@ const getAllRequests = async (filters = {}) => {
     params.push(date_to);
   }
 
+  // Búsqueda universal (sin tildes ni mayúsculas, palabras en cualquier orden), igual que Clientes
   if (search) {
-    whereClause += ` AND (u.full_name ILIKE $${paramIndex} OR u.phone ILIKE $${paramIndex} OR mr.description ILIKE $${paramIndex} OR mr.request_number ILIKE $${paramIndex})`;
-    params.push(`%${search}%`);
-    paramIndex++;
+    const addParam = (value) => {
+      params.push(value);
+      return `$${paramIndex++}`;
+    };
+    const haystack = searchHaystackSql(customerSearchColumns('u', 'cust'), 'mr.description', 'mr.request_number');
+    searchConditions(search, addParam, haystack).forEach((condition) => {
+      whereClause += ` AND ${condition}`;
+    });
   }
 
   const countQuery = `SELECT COUNT(*) ${baseFrom} ${whereClause}`;

@@ -7,6 +7,19 @@ const cashRegisterModel = require('./cashRegisterModel');
 const customerCreditModel = require('./customerCreditModel');
 const creditRiskService = require('../services/creditRiskService');
 const emptyContainerStockModel = require('./emptyContainerStockModel');
+const { normalizeSql, searchHaystackSql, customerSearchColumns, searchConditions } = require('../utils/textSearch');
+
+/** Dónde busca el listado de pedidos: pedido + cliente (igual que Clientes) + repartidor */
+const ORDER_SEARCH_HAYSTACK_SQL = searchHaystackSql(
+  'o.order_number',
+  customerSearchColumns('u', 'c'),
+  'du.full_name',
+  'o.delivery_address',
+  'o.order_status::text',
+  'o.payment_method::text',
+  'o.actual_payment_method',
+  'CAST(o.total AS TEXT)'
+);
 
 // Estado de cobro del crédito de cada pedido (FIFO sobre el libro mayor del cliente).
 // Compartido con el historial de ventas: ver models/sqlFragments/orderCreditStatus.js
@@ -138,27 +151,24 @@ const getAll = async (filters = {}) => {
     whereClause += ` AND o.scheduled_at IS NULL`;
   }
 
+  // Búsqueda universal (sin tildes ni mayúsculas, palabras en cualquier orden), igual que Clientes.
+  // Cada palabra puede estar en el pedido, el cliente, el repartidor o algún producto.
   if (search) {
-    whereClause += ` AND (
-      o.order_number ILIKE $${paramIndex}
-      OR u.full_name ILIKE $${paramIndex}
-      OR u.phone ILIKE $${paramIndex}
-      OR c.dni ILIKE $${paramIndex}
-      OR du.full_name ILIKE $${paramIndex}
-      OR o.delivery_address ILIKE $${paramIndex}
-      OR o.order_status::text ILIKE $${paramIndex}
-      OR o.payment_method::text ILIKE $${paramIndex}
-      OR o.actual_payment_method ILIKE $${paramIndex}
-      OR CAST(o.total AS TEXT) ILIKE $${paramIndex}
+    const addParam = (value) => {
+      params.push(value);
+      return `$${paramIndex++}`;
+    };
+    searchConditions(search, addParam, (term) => `(
+      ${ORDER_SEARCH_HAYSTACK_SQL} LIKE ${term}
       OR EXISTS (
         SELECT 1 FROM order_details od
         JOIN products p ON od.product_id = p.id
         WHERE od.order_id = o.id AND od.status = 1
-        AND p.name ILIKE $${paramIndex}
+        AND ${normalizeSql('p.name')} LIKE ${term}
       )
-    )`;
-    params.push(`%${search}%`);
-    paramIndex++;
+    )`).forEach((condition) => {
+      whereClause += ` AND ${condition}`;
+    });
   }
 
   // Count query
@@ -3068,10 +3078,16 @@ const getOrdersForPreregistration = async (filters = {}) => {
     params.push(deliverer_id);
   }
 
+  // Búsqueda universal (sin tildes ni mayúsculas, palabras en cualquier orden), igual que Clientes
   if (search) {
-    whereClause += ` AND (o.order_number ILIKE $${paramIndex} OR u.full_name ILIKE $${paramIndex})`;
-    params.push(`%${search}%`);
-    paramIndex++;
+    const addParam = (value) => {
+      params.push(value);
+      return `$${paramIndex++}`;
+    };
+    const haystack = searchHaystackSql('o.order_number', customerSearchColumns('u', 'c'));
+    searchConditions(search, addParam, haystack).forEach((condition) => {
+      whereClause += ` AND ${condition}`;
+    });
   }
 
   // Count query

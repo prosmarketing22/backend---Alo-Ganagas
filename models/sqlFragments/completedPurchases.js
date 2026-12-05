@@ -28,13 +28,11 @@ const PURCHASE_LINES_FROM = `
 const GAS_PRODUCT = `p.product_type = 'BALON_GAS'`;
 
 /**
- * Precio habitual de un producto: el precio unitario que más se repite en las
- * recargas (sin envase); si solo compró con envase, el más repetido en general.
+ * Precio habitual de un producto: el precio unitario de su ÚLTIMA compra
+ * (la más reciente entregada). El envase se cobra aparte (container_price),
+ * así que unit_price es siempre el precio del producto.
  */
-const HABITUAL_PRICE = `COALESCE(
-  MODE() WITHIN GROUP (ORDER BY od.unit_price) FILTER (WHERE COALESCE(od.includes_container, false) = false),
-  MODE() WITHIN GROUP (ORDER BY od.unit_price)
-)`;
+const HABITUAL_PRICE = `(ARRAY_AGG(od.unit_price ORDER BY ${PURCHASED_AT} DESC, o.id DESC, od.id DESC))[1]`;
 
 /**
  * Días entre compras de gas por cliente (días calendario distintos).

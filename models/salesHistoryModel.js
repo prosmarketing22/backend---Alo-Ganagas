@@ -1,5 +1,6 @@
 const pool = require('../config/db');
 const { CREDIT_STATUS_JOIN, CREDIT_STATUS_COLUMNS } = require('./sqlFragments/orderCreditStatus');
+const { searchHaystackSql, customerSearchColumns, searchConditions } = require('../utils/textSearch');
 
 /* ============================================================
    FRAGMENTOS SQL DEL HISTORIAL DE VENTAS
@@ -81,6 +82,11 @@ const normalizeFilters = (query = {}) => {
  *   orderWhere: condiciones del pedido (sin filtros de línea)
  *   lineMatch:  condición booleana sobre una línea (alias od / p), null si no hay filtros de línea
  */
+/** Dónde busca el historial de ventas: pedido + cliente (igual que Clientes) + repartidor */
+const SALES_SEARCH_HAYSTACK_SQL = searchHaystackSql(
+  'o.order_number', customerSearchColumns('u', 'c'), 'du.full_name', 'o.delivery_address'
+);
+
 const buildFilters = (filters) => {
   const params = [];
   const add = (value) => {
@@ -103,17 +109,8 @@ const buildFilters = (filters) => {
     conditions.push(`o.order_status NOT IN ('ENTREGADO', 'CANCELADO')`);
   }
 
-  if (filters.search) {
-    const term = add(`%${filters.search}%`);
-    conditions.push(`(
-      o.order_number ILIKE ${term}
-      OR u.full_name ILIKE ${term}
-      OR u.phone ILIKE ${term}
-      OR c.dni ILIKE ${term}
-      OR du.full_name ILIKE ${term}
-      OR o.delivery_address ILIKE ${term}
-    )`);
-  }
+  // Búsqueda universal (sin tildes ni mayúsculas, palabras en cualquier orden), igual que Clientes
+  conditions.push(...searchConditions(filters.search, add, SALES_SEARCH_HAYSTACK_SQL));
 
   const lineConditions = [];
   if (filters.product_ids.length > 0) {

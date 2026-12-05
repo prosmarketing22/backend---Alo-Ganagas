@@ -66,6 +66,9 @@ const creditRiskScheduler = require('./services/creditRiskScheduler');
 const maintenanceTechSchema = require('./models/maintenanceTechSchema');
 const collectionOperationSchema = require('./models/collectionOperationSchema');
 const collectionRoutes = require('./routes/collectionRoutes');
+const emailSettingsRoutes = require('./routes/emailSettingsRoutes');
+const emailSettingsModel = require('./models/emailSettingsModel');
+const passwordResetModel = require('./models/passwordResetModel');
 
 const app = express();
 const server = http.createServer(app);
@@ -260,6 +263,9 @@ app.use('/api/special-price-adjustments', specialPriceAdjustmentRoutes);
 // Cobro y devolución unificados (repartidor) + reporte para Gerencia y Base
 app.use('/api/collections', collectionRoutes);
 
+// Correo de envío (SMTP) para la recuperación de contraseña (solo GERENTE)
+app.use('/api/email-settings', emailSettingsRoutes);
+
 // ========================================
 // RUTA DE PRUEBA
 // ========================================
@@ -418,6 +424,15 @@ ensureCustomerServiceSchema()
       await collectionOperationSchema.ensureSchema();
     } catch (err) {
       console.error('Error en migración de cobro y devolución unificados:', err.message);
+    }
+  })
+  // Recuperación de contraseña: cuenta de correo de envío (GERENTE) y enlaces únicos.
+  .then(async () => {
+    try {
+      await emailSettingsModel.ensureSchema();
+      await passwordResetModel.ensureSchema();
+    } catch (err) {
+      console.error('Error en migración de recuperación de contraseña (email_settings / password_reset_tokens):', err.message);
     }
   })
   .then(() => server.listen(PORT, () => {

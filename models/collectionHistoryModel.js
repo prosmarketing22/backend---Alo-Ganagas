@@ -1,15 +1,15 @@
 const pool = require('../config/db');
 const { normalizeSql, normalizeText } = require('../utils/textSearch');
 const { getAllowedMethods, legacyOriginLabel } = require('./collectionOperationModel');
-const { COLLECTION_ACTIVITY_CTE, relatedOrdersCte } = require('./sqlFragments/collectionActivity');
+const { COLLECTION_ACTIVITY_CTE, containersAfterJoin, relatedOrdersCte } = require('./sqlFragments/collectionActivity');
 
 /* ============================================================
-   HISTORIAL DE COBROS DEL REPARTIDOR (solo lectura)
+   HISTORIAL DE PAGOS DEL REPARTIDOR (solo lectura)
    ------------------------------------------------------------
    - "Mis cobros":   lo que cobró / recibió el repartidor autenticado.
    - "Todos los cobros": lo de todos los repartidores (y lo recibido en oficina).
-   Mismas filas que "Pagados" de Gerencia/Base: operaciones CD- y cobros/devoluciones
-   de otros flujos (sqlFragments/collectionActivity).
+   Mismas filas que "Pagados" de Gerencia/Base: una por visita, con el cobro de dinero y el
+   recojo de envases juntos aunque se hayan grabado por separado (sqlFragments/collectionActivity).
 
    Seguridad: columnas en LISTA BLANCA. No se devuelven comprobantes, DNI FISE, notas,
    almacén, comportamiento de pago, límite de crédito ni datos de la caja.
@@ -105,8 +105,8 @@ const buildFilteredSql = (filters) => {
       c.address,
       c.district,
       c.reference,
-      f.operation_number,
-      regexp_replace(COALESCE(f.operation_number, ''), '-0+', '-'),
+      array_to_string(f.operation_numbers, ' '),
+      regexp_replace(array_to_string(f.operation_numbers, ' '), '-0+', '-', 'g'),
       rs.order_numbers,
       us.full_name
     )`);
@@ -147,6 +147,32 @@ const MIXED_SQL = `
 `;
 
 /**
+ * Movimientos que componen la visita (cobro de dinero y recojos registrados por separado),
+ * en orden de hora y con su etiqueta. Solo método, monto, envases y Nº de cobro.
+ */
+const toParts = (parts) => (Array.isArray(parts) ? parts : []).map((part) => {
+  const amount = Number(part.amount) || 0;
+  const row = {
+    amount,
+    order_id: part.with_order ? 1 : null,
+    returned_on_delivery: Boolean(part.on_delivery),
+    balloons_returned: Number(part.balloons_returned) || 0,
+    bidons_returned: Number(part.bidons_returned) || 0
+  };
+  return {
+    source: part.source,
+    operation_number: part.operation_number || null,
+    label: part.source === 'OPERATION' ? `Cobro N° ${part.operation_number}` : legacyOriginLabel(row),
+    moved_at: part.moved_at,
+    amount,
+    payment_method: amount > 0 ? part.payment_method || null : null,
+    mixed_payment_details: Array.isArray(part.mixed_payment_details) ? part.mixed_payment_details : null,
+    balloons_returned: row.balloons_returned,
+    bidons_returned: row.bidons_returned
+  };
+});
+
+/**
  * Historial paginado (más recientes primero) + indicadores del resultado completo.
  */
 const getHistory = async (query, viewerId) => {
@@ -168,10 +194,14 @@ const getHistory = async (query, viewerId) => {
       ),
       ${searching ? '' : `${relatedOrdersCte('page')},`}
       result AS (
-        SELECT f.source, f.ref, f.operation_number, f.order_id, f.returned_on_delivery, f.moved_at,
+        SELECT f.source, f.ref, f.operation_number, f.operation_numbers, f.order_id, f.returned_on_delivery,
+               f.moved_at, f.first_moved_at,
                f.amount, f.payment_method, ${MIXED_SQL} AS mixed_payment_details,
                CASE WHEN f.amount > 0 THEN f.debt_after END AS debt_after,
                f.balloons_returned, f.bidons_returned,
+               COALESCE(f.balloons_after, pend.balloons) AS balloons_after,
+               COALESCE(f.bidons_after, pend.bidons) AS bidons_after,
+               f.parts_count, f.parts,
                f.customer_name, f.customer_phone, f.customer_address, f.customer_district, f.customer_reference,
                f.user_id AS collected_by, f.user_name AS collected_by_name, f.user_role AS collected_by_role,
                (f.user_id = ${viewerParam}) AS is_mine,
@@ -180,6 +210,7 @@ const getHistory = async (query, viewerId) => {
                COALESCE(rel.related_orders, '[]'::jsonb) AS related_orders
         FROM page f
         LEFT JOIN related rel ON rel.source = f.source AND rel.ref = f.ref
+        ${containersAfterJoin('f')}
       )
       SELECT * FROM result
       ORDER BY moved_at DESC, ref DESC
@@ -188,6 +219,7 @@ const getHistory = async (query, viewerId) => {
       WITH ${cte}
       SELECT COUNT(*)::int AS records,
              COUNT(*) FILTER (WHERE amount > 0)::int AS collections,
+             COUNT(*) FILTER (WHERE amount <= 0)::int AS returns,
              COALESCE(SUM(amount), 0)::float AS amount,
              COUNT(*) FILTER (WHERE amount > 0 AND debt_after > 0.005)::int AS partial,
              COUNT(DISTINCT user_id)::int AS collectors,
@@ -209,12 +241,13 @@ const getHistory = async (query, viewerId) => {
       payment_method: filters.payment_method,
       status: filters.status
     },
-    data: rows.rows.map(({ order_id, returned_on_delivery, ...row }) => ({
+    data: rows.rows.map(({ order_id, returned_on_delivery, parts, ...row }) => ({
       ...row,
       id: `${row.source}-${row.ref}`,
       origin_label: row.source === 'LEGACY'
-        ? legacyOriginLabel({ amount: row.amount, order_id, returned_on_delivery })
-        : null
+        ? legacyOriginLabel({ ...row, order_id, returned_on_delivery })
+        : null,
+      parts: toParts(parts)
     })),
     summary: { ...summary, amount: Math.round(summary.amount * 100) / 100 },
     pagination: {

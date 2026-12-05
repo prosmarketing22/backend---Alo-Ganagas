@@ -1,10 +1,12 @@
 const pool = require('../config/db');
 const {
+  COLLECTION_CUSTOMER_HAYSTACK_SQL,
   PENDING_LOANS_CTE,
   getAllowedMethods,
   legacyOriginLabel
 } = require('./collectionOperationModel');
-const { COLLECTION_ACTIVITY_CTE } = require('./sqlFragments/collectionActivity');
+const { searchHaystackSql, customerSearchColumns, searchConditions, searchPatterns } = require('../utils/textSearch');
+const { COLLECTION_ACTIVITY_CTE, containersAfterJoin } = require('./sqlFragments/collectionActivity');
 
 /**
  * CRÉDITOS Y COBROS — vista unificada de Gerencia y Base
@@ -132,13 +134,14 @@ const listCustomers = async ({ search, filter, page, limit } = {}) => {
   const filterKey = FILTERS[filter] ? filter : 'ALL';
   const paging = pageParams(page, limit);
   const params = [];
-  let searchSql = '';
-  const term = searchTerm(search);
-  if (term) {
-    params.push(`%${term}%`);
-    searchSql = `AND (u.full_name ILIKE $1 OR u.phone ILIKE $1 OR u.email ILIKE $1 OR c.address ILIKE $1
-                      OR c.district ILIKE $1 OR c.reference ILIKE $1 OR c.dni ILIKE $1)`;
-  }
+  const addParam = (value) => {
+    params.push(value);
+    return `$${params.length}`;
+  };
+  // Búsqueda universal (sin tildes ni mayúsculas, palabras en cualquier orden), igual que Clientes
+  const searchSql = searchConditions(searchTerm(search), addParam, COLLECTION_CUSTOMER_HAYSTACK_SQL)
+    .map((condition) => `AND ${condition}`)
+    .join(' ');
   const where = `WHERE c.status = 'active' AND ${FILTERS[filterKey]} ${searchSql}`;
 
   const [rows, totals, kpis] = await Promise.all([
@@ -363,10 +366,13 @@ const OPERATION_TYPES = {
   BIDONS: 'a.bidons_returned > 0'
 };
 
+/** Datos del cliente donde busca "Pagados" (cu = users del cliente) */
+const OPERATIONS_SEARCH_HAYSTACK_SQL = searchHaystackSql(customerSearchColumns('cu', 'c'), 'c.reference');
+
 /**
  * Filas de "Pagados": operaciones CD- y cobros/devoluciones de otros flujos, con la misma forma
  * (sqlFragments/collectionActivity, compartido con el Historial de Cobros del repartidor).
- * Parámetros: $1 desde, $2 hasta, $3 repartidor, $4 búsqueda (patrón ILIKE o NULL).
+ * Parámetros: $1 desde, $2 hasta, $3 repartidor, $4 búsqueda (patrones '%palabra%'; [] = sin búsqueda).
  */
 const OPERATIONS_CTE = (typeKey) => `
   ${COLLECTION_ACTIVITY_CTE},
@@ -376,8 +382,7 @@ const OPERATIONS_CTE = (typeKey) => `
     JOIN customers c ON c.id = a.customer_id
     JOIN users cu ON cu.id = c.user_id
     WHERE ${OPERATION_TYPES[typeKey]}
-      AND ($4::text IS NULL OR cu.full_name ILIKE $4 OR cu.phone ILIKE $4 OR c.address ILIKE $4
-           OR c.district ILIKE $4 OR c.dni ILIKE $4)
+      AND ${OPERATIONS_SEARCH_HAYSTACK_SQL} LIKE ALL ($4::text[])
   )
 `;
 
@@ -388,28 +393,37 @@ const listOperations = async (filters = {}) => {
   const typeKey = OPERATION_TYPES[filters.type] ? filters.type : 'ALL';
   const term = searchTerm(filters.search);
   const paging = pageParams(filters.page, filters.limit, { min: 10, max: 100, fallback: 30 });
-  const params = [from, to, userId, term ? `%${term}%` : null];
+  const params = [from, to, userId, searchPatterns(term)];
   const cte = OPERATIONS_CTE(typeKey);
 
   const [rows, totals, byMethod, byUser] = await Promise.all([
     pool.query(`
-      WITH ${cte}
-      SELECT f.source, f.ref, f.operation_number, f.order_id, f.customer_id, f.user_id, f.moved_at,
+      WITH ${cte},
+      page AS (
+        SELECT f.*, COUNT(*) OVER()::int AS total_rows
+        FROM filtered f
+        ORDER BY f.moved_at DESC, f.ref DESC
+        LIMIT $5 OFFSET $6
+      )
+      SELECT f.source, f.ref, f.operation_number, f.operation_numbers, f.order_id, f.customer_id, f.user_id,
+             f.moved_at, f.first_moved_at, f.parts_count,
              f.amount, f.payment_method, f.mixed_payment_details, f.debt_after,
-             f.balloons_returned, f.bidons_returned, f.balloons_after, f.bidons_after,
+             f.balloons_returned, f.bidons_returned,
+             COALESCE(f.balloons_after, pend.balloons) AS balloons_after,
+             COALESCE(f.bidons_after, pend.bidons) AS bidons_after,
              f.voucher_path, f.notes, f.warehouse_name, f.returned_on_delivery,
              ord.order_number, cu.full_name AS customer_name, cu.phone AS customer_phone,
              c.address AS customer_address, c.district AS customer_district,
              us.full_name AS user_name, rg.full_name AS registered_by_name, (f.registered_by IS DISTINCT FROM f.user_id) AS registered_by_other,
-             COUNT(*) OVER()::int AS total_rows
-      FROM filtered f
+             f.total_rows
+      FROM page f
       JOIN customers c ON c.id = f.customer_id
       JOIN users cu ON cu.id = c.user_id
       LEFT JOIN users us ON us.id = f.user_id
       LEFT JOIN users rg ON rg.id = f.registered_by
       LEFT JOIN orders ord ON ord.id = f.order_id
+      ${containersAfterJoin('f')}
       ORDER BY f.moved_at DESC, f.ref DESC
-      LIMIT $5 OFFSET $6
     `, [...params, paging.limit, paging.offset]),
     pool.query(`
       WITH ${cte}

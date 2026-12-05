@@ -5,6 +5,13 @@ const s3Service = require('../services/s3Service');
 const {
   CHECKLIST_ITEM_TYPES, FIELD_MODES, PHOTO_SLOTS, SEVERITIES, RESULTS, TYPE_ICONS
 } = require('./maintenanceTechSchema');
+const { searchHaystackSql, customerSearchColumns, searchTerms } = require('../utils/textSearch');
+
+/** Dónde busca el historial de servicios técnicos: cliente (igual que Clientes) + servicio */
+const SERVICE_SEARCH_HAYSTACK_SQL = searchHaystackSql(
+  customerSearchColumns('u', 'c'),
+  'msv.service_number', 'msv.equipment_label', 'msv.problem_type'
+);
 
 /**
  * REGISTRO TÉCNICO DE MANTENIMIENTO
@@ -871,11 +878,10 @@ const buildServiceFilters = (filters, startIndex = 1) => {
   if (toInt(filters.service_type_id)) add('msv.service_type_id = ?', toInt(filters.service_type_id));
   if (RESULTS.includes(filters.result)) add('msv.result = ?', filters.result);
   if (['PENDIENTE', 'ATENDIDO'].includes(filters.follow_up)) add('msv.follow_up_status = ?', filters.follow_up);
-  const search = cleanText(filters.search, 80);
-  if (search) {
-    add(`(u.full_name ILIKE ? OR u.phone ILIKE ? OR msv.service_number ILIKE ? OR c.address ILIKE ?
-          OR msv.equipment_label ILIKE ? OR msv.problem_type ILIKE ?)`, `%${search}%`);
-  }
+  // Búsqueda universal (sin tildes ni mayúsculas, palabras en cualquier orden), igual que Clientes
+  searchTerms(cleanText(filters.search, 80)).forEach((term) => {
+    add(`${SERVICE_SEARCH_HAYSTACK_SQL} LIKE ?`, `%${term}%`);
+  });
   return { where: conditions.join(' AND '), params, nextIndex: i };
 };
 

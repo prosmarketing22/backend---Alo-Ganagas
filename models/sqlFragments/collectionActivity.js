@@ -1,39 +1,61 @@
 /**
  * TODO LO COBRADO Y RECIBIDO DE CLIENTES (fragmentos SQL compartidos)
  *
- * Una fila por registro, con la misma forma para las dos fuentes:
+ * Una fila por VISITA: el cobro de dinero y el recojo de balones/bidones que un mismo repartidor
+ * registra para un mismo cliente en la misma pasada salen juntos, aunque se hayan grabado en
+ * registros separados. Movimientos que componen una visita:
  *  - OPERATION: operación CD- (cobro y devolución unificados, del repartidor o de Gerencia/Base)
  *  - LEGACY: cobros y devoluciones de otros flujos (sin operación CD-): cobro de crédito anterior,
- *    cobro de deuda o devolución al entregar un pedido. Se agrupan por cliente, usuario e instante
- *    de la transacción (NOW() es el mismo dentro de una transacción), así el cobro y la devolución
- *    hechos en el mismo registro salen juntos y nada se repite.
- * Mismas fuentes y criterios que la caja y el reporte de Gerencia.
+ *    cobro de deuda o devolución al entregar un pedido. El flujo anterior del APK graba el cobro y
+ *    la devolución por separado, con segundos o pocos minutos de diferencia.
+ * Dos movimientos del mismo cliente y del mismo usuario pertenecen a la misma visita si entre uno
+ * y el siguiente pasan VISIT_GAP_MINUTES o menos (en producción, los pares cobro↔recojo quedan
+ * dentro de 10 min y el siguiente movimiento aparece recién después de 30 min).
+ * Cada movimiento se filtra por fecha antes de agrupar: los totales por periodo son exactamente
+ * los mismos que los de la caja y el reporte de Gerencia.
  *
  * Lo usan la pestaña Pagados de Gerencia/Base (collectionStaffModel.listOperations) y el
- * Historial de Cobros del repartidor (collectionHistoryModel).
+ * Historial de Pagos del repartidor (collectionHistoryModel).
  */
 
 const LIMA_TZ = 'America/Lima';
+const VISIT_GAP_MINUTES = 10;
 
 const dateRange = (column) => `
   ($1::date IS NULL OR (${column} AT TIME ZONE '${LIMA_TZ}')::date >= $1::date)
   AND ($2::date IS NULL OR (${column} AT TIME ZONE '${LIMA_TZ}')::date <= $2::date)
 `;
 
+/** El pago mixto guardado como arreglo [{ method, amount }] (cualquier otro valor = vacío) */
+const mixedArray = (methodCol, detailsCol) => `
+  CASE WHEN ${methodCol} = 'MIXTO' AND jsonb_typeof(${detailsCol}) = 'array' THEN ${detailsCol} ELSE '[]'::jsonb END
+`;
+
 /**
- * Deja disponible el CTE `activity`.
+ * Deja disponible el CTE `activity` (una fila por visita).
  * Parámetros: $1 desde, $2 hasta (YYYY-MM-DD o NULL), $3 usuario que cobró / recogió (NULL = todos).
- * tx_ids / return_ids: abonos y devoluciones que componen cada fila (para enlazar sus pedidos).
+ * Columnas principales:
+ *  - source: OPERATION si la visita incluye una operación CD-, si no LEGACY
+ *  - ref: id de la primera operación CD- o 'L-cliente-usuario-instante' (único por visita)
+ *  - operation_number / operation_numbers: Nº de cobro CD- (la primera / todas)
+ *  - moved_at: último movimiento de la visita; first_moved_at: el primero
+ *  - amount, payment_method (MIXTO si se usó más de un método) y mixed_payment_details por método
+ *  - debt_after: deuda que quedó después del último cobro de la visita
+ *  - balloons_after / bidons_after: envases pendientes que guardó la operación CD- cuando es el
+ *    último movimiento de la visita (si no, NULL: ver containersAfterJoin)
+ *  - tx_ids / return_ids: abonos y devoluciones de la visita (para enlazar sus pedidos)
+ *  - parts / parts_count: movimientos que componen la visita (solo datos no sensibles)
  */
 const COLLECTION_ACTIVITY_CTE = `
-  ops AS (
-    SELECT 'OPERATION'::text AS source, o.id::text AS ref, o.operation_number::text AS operation_number,
+  moves AS (
+    SELECT 'OPERATION'::text AS kind, 'O' || o.id AS move_key, o.id AS op_id, o.operation_number::text AS operation_number,
            NULL::int AS order_id, o.customer_id, o.collected_by AS user_id, o.user_id_registration AS registered_by,
            o.date_time_registration AS moved_at, o.amount::float AS amount, o.payment_method::text AS payment_method,
            o.mixed_payment_details, o.debt_after::float AS debt_after,
-           o.balloons_returned, o.bidons_returned, o.balloons_after, o.bidons_after,
+           o.balloons_returned::int AS balloons_returned, o.bidons_returned::int AS bidons_returned,
+           o.balloons_after::int AS balloons_after, o.bidons_after::int AS bidons_after,
            o.voucher_path::text AS voucher_path, o.notes::text AS notes, w.name::text AS warehouse_name,
-           FALSE AS returned_on_delivery,
+           FALSE AS on_delivery,
            ARRAY_REMOVE(ARRAY[o.credit_transaction_id], NULL)::int[] AS tx_ids,
            ARRAY(
              SELECT r.id FROM customer_loan_returns r
@@ -43,48 +65,166 @@ const COLLECTION_ACTIVITY_CTE = `
     LEFT JOIN warehouses w ON w.id = o.warehouse_id
     WHERE o.status = 'active' AND ${dateRange('o.date_time_registration')}
       AND ($3::int IS NULL OR o.collected_by = $3)
-  ),
-  legacy_moves AS (
-    SELECT t.customer_id, t.collection_date AS moved_at, t.collected_by AS user_id, t.user_id_registration AS registered_by,
-           t.amount, t.payment_method::text AS payment_method, t.new_debt, t.order_id, t.voucher_path::text AS voucher_path,
-           NULL::text AS container_type, 0 AS quantity, NULL::text AS notes,
-           t.id AS tx_id, NULL::int AS return_id
+    UNION ALL
+    SELECT 'LEGACY', 'T' || t.id, NULL, NULL,
+           t.order_id, t.customer_id, t.collected_by, t.user_id_registration,
+           t.collection_date, t.amount::float, t.payment_method::text,
+           NULL::jsonb, t.new_debt::float,
+           0, 0, NULL::int, NULL::int,
+           t.voucher_path::text, NULL::text, NULL::text,
+           FALSE,
+           ARRAY[t.id]::int[], '{}'::int[]
     FROM customer_credit_transactions t
     WHERE t.transaction_type = 'ABONO' AND t.origin IN ('PAGO_TOTAL', 'PAGO_PARCIAL') AND t.status = 'active'
       AND t.collection_operation_id IS NULL AND ${dateRange('t.collection_date')}
       AND ($3::int IS NULL OR t.collected_by = $3)
     UNION ALL
-    SELECT r.customer_id, r.date_time_registration, r.returned_by, r.user_id_registration,
-           NULL, NULL, NULL, NULL, NULL, l.container_type::text, r.quantity_returned, r.notes::text,
-           NULL, r.id
+    SELECT 'LEGACY', 'R' || r.id, NULL, NULL,
+           NULL, r.customer_id, r.returned_by, r.user_id_registration,
+           r.date_time_registration, 0::float, NULL::text,
+           NULL::jsonb, NULL::float,
+           CASE WHEN l.container_type = 'BALON_GAS' THEN r.quantity_returned ELSE 0 END,
+           CASE WHEN l.container_type = 'BIDON_AGUA' THEN r.quantity_returned ELSE 0 END,
+           NULL::int, NULL::int,
+           NULL::text, r.notes::text, NULL::text,
+           COALESCE(r.notes ILIKE '%entrega%', FALSE),
+           '{}'::int[], ARRAY[r.id]::int[]
     FROM customer_loan_returns r
     JOIN customer_loans l ON l.id = r.customer_loan_id
     WHERE r.status = 'active' AND l.debt_type = 'NOS_DEBEN'
       AND r.collection_operation_id IS NULL AND ${dateRange('r.date_time_registration')}
       AND ($3::int IS NULL OR r.returned_by = $3)
   ),
-  legacy AS (
-    SELECT 'LEGACY'::text AS source,
-           'L-' || customer_id || '-' || COALESCE(user_id, 0) || '-' || FLOOR(EXTRACT(EPOCH FROM moved_at) * 1000000)::bigint AS ref,
-           NULL::text AS operation_number, MAX(order_id) AS order_id, customer_id, user_id,
-           MAX(registered_by) AS registered_by, moved_at,
-           COALESCE(SUM(amount), 0)::float AS amount, MAX(payment_method) AS payment_method, NULL::jsonb AS mixed_payment_details,
-           CASE WHEN COALESCE(SUM(amount), 0) > 0 THEN MIN(new_debt)::float END AS debt_after,
-           COALESCE(SUM(quantity) FILTER (WHERE container_type = 'BALON_GAS'), 0)::int AS balloons_returned,
-           COALESCE(SUM(quantity) FILTER (WHERE container_type = 'BIDON_AGUA'), 0)::int AS bidons_returned,
-           NULL::int AS balloons_after, NULL::int AS bidons_after,
-           MAX(voucher_path) AS voucher_path, MAX(notes) AS notes, NULL::text AS warehouse_name,
-           COALESCE(BOOL_OR(notes ILIKE '%entrega%'), FALSE) AS returned_on_delivery,
-           COALESCE(ARRAY_AGG(tx_id) FILTER (WHERE tx_id IS NOT NULL), '{}')::int[] AS tx_ids,
-           COALESCE(ARRAY_AGG(return_id) FILTER (WHERE return_id IS NOT NULL), '{}')::int[] AS return_ids
-    FROM legacy_moves
-    GROUP BY customer_id, user_id, moved_at
+  visit_marks AS (
+    SELECT m.*, COALESCE(m.user_id, 0) AS user_key,
+           CASE WHEN m.moved_at - LAG(m.moved_at) OVER w <= INTERVAL '${VISIT_GAP_MINUTES} minutes' THEN 0 ELSE 1 END AS starts_visit
+    FROM moves m
+    WINDOW w AS (PARTITION BY m.customer_id, COALESCE(m.user_id, 0) ORDER BY m.moved_at, m.move_key)
+  ),
+  visit_moves AS (
+    SELECT v.*,
+           SUM(v.starts_visit) OVER (
+             PARTITION BY v.customer_id, v.user_key ORDER BY v.moved_at, v.move_key ROWS UNBOUNDED PRECEDING
+           ) AS visit_no
+    FROM visit_marks v
+  ),
+  visit_methods AS (
+    SELECT v.customer_id, v.user_key, v.visit_no, p.method, ROUND(SUM(p.amount)::numeric, 2) AS amount
+    FROM visit_moves v
+    CROSS JOIN LATERAL (
+      SELECT d->>'method' AS method, (d->>'amount')::numeric AS amount
+      FROM jsonb_array_elements(${mixedArray('v.payment_method', 'v.mixed_payment_details')}) d
+      UNION ALL
+      SELECT v.payment_method, v.amount::numeric
+      WHERE jsonb_array_length(${mixedArray('v.payment_method', 'v.mixed_payment_details')}) = 0
+    ) p
+    WHERE v.amount > 0
+    GROUP BY v.customer_id, v.user_key, v.visit_no, p.method
+  ),
+  visit_payment AS (
+    SELECT customer_id, user_key, visit_no,
+           CASE WHEN COUNT(*) = 1 THEN MAX(method) ELSE 'MIXTO' END AS payment_method,
+           CASE WHEN COUNT(*) > 1
+             THEN jsonb_agg(jsonb_build_object('method', method, 'amount', amount) ORDER BY amount DESC, method)
+           END AS mixed_payment_details
+    FROM visit_methods
+    GROUP BY customer_id, user_key, visit_no
+  ),
+  visit_links AS (
+    SELECT v.customer_id, v.user_key, v.visit_no,
+           COALESCE(ARRAY_AGG(x.id ORDER BY x.id) FILTER (WHERE x.k = 'T'), '{}')::int[] AS tx_ids,
+           COALESCE(ARRAY_AGG(x.id ORDER BY x.id) FILTER (WHERE x.k = 'R'), '{}')::int[] AS return_ids
+    FROM visit_moves v
+    CROSS JOIN LATERAL (
+      SELECT 'T' AS k, unnest(v.tx_ids) AS id
+      UNION ALL
+      SELECT 'R', unnest(v.return_ids)
+    ) x
+    GROUP BY v.customer_id, v.user_key, v.visit_no
+  ),
+  visits AS (
+    SELECT v.customer_id, v.user_key, v.visit_no,
+           CASE WHEN BOOL_OR(v.kind = 'OPERATION') THEN 'OPERATION' ELSE 'LEGACY' END AS source,
+           COALESCE(
+             MIN(v.op_id)::text,
+             'L-' || v.customer_id || '-' || v.user_key || '-' || FLOOR(EXTRACT(EPOCH FROM MIN(v.moved_at)) * 1000000)::bigint
+           ) AS ref,
+           (ARRAY_AGG(v.operation_number ORDER BY v.moved_at, v.move_key) FILTER (WHERE v.operation_number IS NOT NULL))[1] AS operation_number,
+           COALESCE(ARRAY_AGG(v.operation_number ORDER BY v.moved_at, v.move_key) FILTER (WHERE v.operation_number IS NOT NULL), '{}')::text[] AS operation_numbers,
+           MAX(v.order_id) AS order_id,
+           MAX(v.user_id) AS user_id,
+           MAX(v.registered_by) AS registered_by,
+           MAX(v.moved_at) AS moved_at,
+           MIN(v.moved_at) AS first_moved_at,
+           ROUND(COALESCE(SUM(v.amount), 0)::numeric, 2)::float AS amount,
+           (ARRAY_AGG(v.debt_after ORDER BY v.moved_at DESC, v.move_key DESC) FILTER (WHERE v.debt_after IS NOT NULL))[1] AS debt_after,
+           COALESCE(SUM(v.balloons_returned), 0)::int AS balloons_returned,
+           COALESCE(SUM(v.bidons_returned), 0)::int AS bidons_returned,
+           (ARRAY_AGG(v.balloons_after ORDER BY v.moved_at DESC, v.move_key DESC))[1] AS balloons_after,
+           (ARRAY_AGG(v.bidons_after ORDER BY v.moved_at DESC, v.move_key DESC))[1] AS bidons_after,
+           MAX(v.voucher_path) AS voucher_path,
+           STRING_AGG(DISTINCT v.notes, ' · ') AS notes,
+           MAX(v.warehouse_name) AS warehouse_name,
+           BOOL_OR(v.on_delivery) AS returned_on_delivery,
+           COUNT(*)::int AS parts_count,
+           jsonb_agg(jsonb_build_object(
+             'source', v.kind,
+             'operation_number', v.operation_number,
+             'moved_at', v.moved_at,
+             'amount', v.amount,
+             'payment_method', CASE WHEN v.amount > 0 THEN v.payment_method END,
+             'mixed_payment_details', CASE WHEN v.amount > 0 AND v.payment_method = 'MIXTO' THEN (
+               SELECT jsonb_agg(jsonb_build_object('method', d->>'method', 'amount', (d->>'amount')::numeric))
+               FROM jsonb_array_elements(${mixedArray('v.payment_method', 'v.mixed_payment_details')}) d
+             ) END,
+             'balloons_returned', v.balloons_returned,
+             'bidons_returned', v.bidons_returned,
+             'with_order', v.order_id IS NOT NULL,
+             'on_delivery', v.on_delivery
+           ) ORDER BY v.moved_at, v.move_key) AS parts
+    FROM visit_moves v
+    GROUP BY v.customer_id, v.user_key, v.visit_no
   ),
   activity AS (
-    SELECT * FROM ops
-    UNION ALL
-    SELECT * FROM legacy
+    SELECT vi.source, vi.ref, vi.operation_number, vi.operation_numbers, vi.order_id, vi.customer_id, vi.user_id,
+           vi.registered_by, vi.moved_at, vi.first_moved_at, vi.amount,
+           CASE WHEN vi.amount > 0 THEN vp.payment_method END AS payment_method,
+           CASE WHEN vi.amount > 0 THEN vp.mixed_payment_details END AS mixed_payment_details,
+           vi.debt_after, vi.balloons_returned, vi.bidons_returned, vi.balloons_after, vi.bidons_after,
+           vi.voucher_path, vi.notes, vi.warehouse_name, vi.returned_on_delivery,
+           COALESCE(vl.tx_ids, '{}')::int[] AS tx_ids,
+           COALESCE(vl.return_ids, '{}')::int[] AS return_ids,
+           vi.parts_count, vi.parts
+    FROM visits vi
+    LEFT JOIN visit_payment vp USING (customer_id, user_key, visit_no)
+    LEFT JOIN visit_links vl USING (customer_id, user_key, visit_no)
   )
+`;
+
+/**
+ * Envases que el cliente quedó debiendo al terminar la visita (`alias`.moved_at), para las visitas
+ * sin ese dato guardado (registros de otros flujos). Se reconstruye con el libro de préstamos
+ * NOS_DEBEN: prestado hasta ese instante − devuelto hasta ese instante. Coincide con el saldo que
+ * guardan las operaciones CD-.
+ * Uso: `FROM page f ${containersAfterJoin('f')}` → columnas pend.balloons / pend.bidons.
+ */
+const containersAfterJoin = (alias) => `
+  LEFT JOIN LATERAL (
+    SELECT GREATEST(COALESCE(SUM(x.qty) FILTER (WHERE x.container_type = 'BALON_GAS'), 0), 0)::int AS balloons,
+           GREATEST(COALESCE(SUM(x.qty) FILTER (WHERE x.container_type = 'BIDON_AGUA'), 0), 0)::int AS bidons
+    FROM (
+      SELECT l.container_type::text AS container_type, l.quantity AS qty
+      FROM customer_loans l
+      WHERE l.customer_id = ${alias}.customer_id AND l.debt_type = 'NOS_DEBEN' AND l.status IN (1, 2, 3)
+        AND l.date_time_register <= ${alias}.moved_at
+      UNION ALL
+      SELECT l.container_type::text, -r.quantity_returned
+      FROM customer_loan_returns r
+      JOIN customer_loans l ON l.id = r.customer_loan_id
+      WHERE l.customer_id = ${alias}.customer_id AND l.debt_type = 'NOS_DEBEN' AND l.status IN (1, 2, 3)
+        AND r.status = 'active' AND r.date_time_registration <= ${alias}.moved_at
+    ) x
+  ) pend ON TRUE
 `;
 
 /**
@@ -160,7 +300,9 @@ const relatedOrdersCte = (rows = 'activity') => `
 
 module.exports = {
   LIMA_TZ,
+  VISIT_GAP_MINUTES,
   dateRange,
   COLLECTION_ACTIVITY_CTE,
+  containersAfterJoin,
   relatedOrdersCte
 };
