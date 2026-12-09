@@ -62,6 +62,7 @@ const creditRiskModel = require('./models/creditRiskModel');
 const profitReportSchema = require('./models/profitReportSchema');
 const specialPriceAdjustmentRoutes = require('./routes/specialPriceAdjustmentRoutes');
 const specialPriceAdjustmentModel = require('./models/specialPriceAdjustmentModel');
+const specialPriceCampaignModel = require('./models/specialPriceCampaignModel');
 const creditRiskScheduler = require('./services/creditRiskScheduler');
 const maintenanceTechSchema = require('./models/maintenanceTechSchema');
 const collectionOperationSchema = require('./models/collectionOperationSchema');
@@ -406,6 +407,14 @@ ensureCustomerServiceSchema()
       await specialPriceAdjustmentModel.ensureSchema();
     } catch (err) {
       console.error('Error en migración de ajustes masivos de precios especiales:', err.message);
+    }
+  })
+  // Ajuste manual de precios especiales por grupos: procesos, avance por cliente e historial
+  .then(async () => {
+    try {
+      await specialPriceCampaignModel.ensureSchema();
+    } catch (err) {
+      console.error('Error en migración del ajuste manual de precios especiales:', err.message);
     }
   })
   // Registro técnico de mantenimiento: tipos de servicio + checklist, catálogos, equipos del
