@@ -10,8 +10,9 @@ const pool = require('../config/db');
  *                               origen de la falla, tipos de equipo y almacén de repuestos.
  * - customer_equipment          Equipos del cliente (cocina, terma…) para el historial por equipo y
  *                               para saber si un equipo quedó fuera de uso.
- * - maintenance_service_parts   Repuestos usados (accesorios del catálogo) con costo congelado y el
- *                               movimiento de inventario (SALIDA) que generaron.
+ * - maintenance_service_parts   Repuestos usados (accesorios del catálogo) con precio de venta y costo
+ *                               congelados (subtotal = precio de venta × cantidad) y el movimiento de
+ *                               inventario (SALIDA) que generaron.
  * - maintenance_services        Columnas nuevas: tipo, equipo, diagnóstico, checklist respondido,
  *                               seguridad, conformidad del cliente y seguimiento.
  *

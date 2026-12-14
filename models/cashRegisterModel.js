@@ -105,7 +105,34 @@ const getActiveByUserId = async (userId) => {
     LIMIT 1
   `;
   const result = await pool.query(query, [userId]);
-  return result.rows[0] || null;
+  return attachServiceIncomes(result.rows[0] || null);
+};
+
+/**
+ * Cobros de servicios a domicilio (lavado de cocina) que entraron a la caja.
+ * Ya están sumados en los balances; se listan para que el movimiento se vea.
+ * Lectura aparte y tolerante: si falla, la caja se muestra igual que antes.
+ */
+const attachServiceIncomes = async (register) => {
+  if (!register) return register;
+  try {
+    const { rows } = await pool.query(`
+      SELECT p.id, p.amount, p.payment_method, p.operation_number, p.paid_at,
+             r.id AS request_id, r.code, r.cleaning_type_label, r.address, r.district,
+             cu.full_name AS customer_name
+      FROM home_service_payments p
+      JOIN home_service_requests r ON r.id = p.request_id
+      JOIN customers c ON c.id = r.customer_id
+      JOIN users cu ON cu.id = c.user_id
+      WHERE p.cash_register_id = $1 AND p.status = 'active'
+      ORDER BY p.paid_at DESC
+    `, [register.id]);
+    register.service_incomes = rows;
+  } catch (error) {
+    console.error('No se pudieron leer los cobros de servicios de la caja:', error.message);
+    register.service_incomes = [];
+  }
+  return register;
 };
 
 /**
@@ -334,7 +361,7 @@ const getById = async (id) => {
     WHERE cr.id = $1 AND cr.status = 'active'
   `;
   const result = await pool.query(query, [id]);
-  return result.rows[0] || null;
+  return attachServiceIncomes(result.rows[0] || null);
 };
 
 /**

@@ -7,7 +7,9 @@ const cashRegisterModel = require('./cashRegisterModel');
 const customerCreditModel = require('./customerCreditModel');
 const creditRiskService = require('../services/creditRiskService');
 const emptyContainerStockModel = require('./emptyContainerStockModel');
+const appPaymentModel = require('./appPaymentModel');
 const { normalizeSql, searchHaystackSql, customerSearchColumns, searchConditions } = require('../utils/textSearch');
+const { isUnitProductType } = require('../utils/productTypes');
 
 /** Dónde busca el listado de pedidos: pedido + cliente (igual que Clientes) + repartidor */
 const ORDER_SEARCH_HAYSTACK_SQL = searchHaystackSql(
@@ -25,6 +27,7 @@ const ORDER_SEARCH_HAYSTACK_SQL = searchHaystackSql(
 // Compartido con el historial de ventas: ver models/sqlFragments/orderCreditStatus.js
 const { CREDIT_STATUS_JOIN, CREDIT_STATUS_COLUMNS } = require('./sqlFragments/orderCreditStatus');
 const { ORDER_ORIGIN_JOIN, ORDER_ORIGIN_COLUMNS } = require('./sqlFragments/orderOrigin');
+const { appPaymentColumn } = require('./sqlFragments/appPayment');
 
 /**
  * Generar numero de pedido unico
@@ -199,6 +202,7 @@ const getAll = async (filters = {}) => {
       c.district AS customer_district,
       du.full_name AS deliverer_name,
       ${ORDER_ORIGIN_COLUMNS},
+      ${appPaymentColumn('o')},
       ${CREDIT_STATUS_COLUMNS}
     FROM orders o
     LEFT JOIN customers c ON o.customer_id = c.id
@@ -242,6 +246,7 @@ const getCalendar = async (from, to) => {
       c.district AS customer_district,
       du.full_name AS deliverer_name,
       ${ORDER_ORIGIN_COLUMNS},
+      ${appPaymentColumn('o')},
       COALESCE((
         SELECT json_agg(json_build_object('name', p.name, 'quantity', od.quantity) ORDER BY od.id)
         FROM order_details od
@@ -309,6 +314,7 @@ const getById = async (id) => {
       du.full_name AS deliverer_name,
       du.phone AS deliverer_phone,
       ${ORDER_ORIGIN_COLUMNS},
+      ${appPaymentColumn('o')},
       ${CREDIT_STATUS_COLUMNS}
     FROM orders o
     LEFT JOIN customers c ON o.customer_id = c.id
@@ -617,9 +623,9 @@ const create = async (data, userId) => {
 
       // DESCONTAR STOCK AL MOMENTO DE CREAR EL PEDIDO
       // Esto reserva el stock del almacén específico seleccionado para cada producto
-      // Para ACCESORIO: quantity_full=0 porque es campo Int (solo aplica a envases),
-      // el descuento usa el campo quantity (Decimal) directamente
-      const isAccesorio = detail.product_type === 'ACCESORIO';
+      // Productos sin envase (ACCESORIO, LIMPIEZA_HOGAR): quantity_full=0 porque es campo
+      // Int (solo aplica a envases), el descuento usa el campo quantity (Decimal) directamente
+      const isAccesorio = isUnitProductType(detail.product_type);
       await inventoryService.updateStock({
         product_id: detail.product_id,
         warehouse_id: detail.warehouse_id,
@@ -973,6 +979,22 @@ const confirm = async (id, userId) => {
   return order;
 };
 
+// Un pago desde la App "En verificación" debe resolverse (confirmar u observar) antes de
+// entregarle el pedido a un repartidor: así sabe si cobra o no al entregar.
+const APP_PAYMENT_IN_REVIEW_SQL = (alias) => `
+  NOT EXISTS (
+    SELECT 1 FROM app_payments ap
+    WHERE ap.order_id = ${alias}.id AND ap.status = 'EN_VERIFICACION'
+  )`;
+
+const hasAppPaymentInReview = async (orderId) => {
+  const result = await pool.query(
+    "SELECT 1 FROM app_payments WHERE order_id = $1 AND status = 'EN_VERIFICACION' LIMIT 1",
+    [orderId]
+  );
+  return result.rows.length > 0;
+};
+
 /**
  * Asignar repartidor
  */
@@ -997,11 +1019,15 @@ const assign = async (id, delivererId, userId) => {
         user_id_modification = $3,
         date_time_modification = NOW()
     WHERE id = $1 AND order_status IN ('CONFIRMADO', 'ASIGNADO')
+      AND ${APP_PAYMENT_IN_REVIEW_SQL('orders')}
     RETURNING *
   `;
   const result = await pool.query(query, [id, delivererId, userId]);
 
   if (result.rows.length === 0) {
+    if (await hasAppPaymentInReview(id)) {
+      throw new Error('El pago desde la App de este pedido está en verificación. Verifícalo (confírmalo u obsérvalo) antes de asignar un repartidor.');
+    }
     throw new Error('Pedido no encontrado o no esta en estado valido para asignar');
   }
 
@@ -1258,7 +1284,7 @@ const markInTransit = async (id, userId, warehouseAssignments = null) => {
 
       // Descontar stock de cada detalle
       for (const detail of detailsResult.rows) {
-        const isAccesorioDetail = detail.product_type === 'ACCESORIO';
+        const isAccesorioDetail = isUnitProductType(detail.product_type);
         await inventoryService.updateStock({
           product_id: detail.product_id,
           warehouse_id: detail.warehouse_id,
@@ -1369,7 +1395,9 @@ const markArrived = async (id, userId) => {
  * Soporta uso de puntos GANAGAS al momento de la entrega
  */
 const deliver = async (id, deliveryData, userId) => {
-  const {
+  // `let`: si el cliente ya pagó desde la App (pago verificado por Gerencia),
+  // los datos de cobro se reemplazan por los de ese pago.
+  let {
     amount_paid,
     change_amount = 0,
     details_received,
@@ -1397,7 +1425,10 @@ const deliver = async (id, deliveryData, userId) => {
       FROM orders o
       JOIN customers c ON o.customer_id = c.id
       WHERE o.id = $1 AND o.order_status = 'EN_CAMINO'
+      FOR UPDATE OF o
     `;
+    // FOR UPDATE: evita confirmar dos veces la misma entrega en paralelo y ordena
+    // el bloqueo pedido → pago desde la App (igual que la verificación de Gerencia)
     const orderResult = await client.query(orderQuery, [id]);
     const order = orderResult.rows[0];
 
@@ -1408,6 +1439,32 @@ const deliver = async (id, deliveryData, userId) => {
     // Validar que el pedido tenga un repartidor asignado
     if (!order.deliverer_id) {
       throw new Error('El pedido debe tener un repartidor asignado antes de confirmar la entrega. Asigne un repartidor primero.');
+    }
+
+    // Pago desde la App del cliente:
+    //  - EN_VERIFICACION: el cliente dice que ya pagó; no se entrega cobrando de nuevo
+    //    hasta que Gerencia lo confirme u observe.
+    //  - PAGADO (Gerencia verificó el ingreso): el repartidor no cobra; se registra
+    //    como cobrado con el método y comprobante del pago de la App.
+    //  - PENDIENTE (nunca enviado): se anula al final, porque se cobra en la entrega.
+    const appPayment = await appPaymentModel.lockOpenForOrder(client, id);
+    if (appPayment?.status === 'EN_VERIFICACION') {
+      throw new Error(
+        `El cliente envió un pago desde la App (${appPaymentModel.methodLabel(appPayment.payment_method)} ` +
+        `${appPaymentModel.money(appPayment.amount)}) que Gerencia aún está verificando. ` +
+        'No cobres de nuevo: pide a Gerencia que lo confirme u observe antes de confirmar la entrega.'
+      );
+    }
+    const appPrepaid = appPayment?.status === 'PAGADO' ? appPayment : null;
+    if (appPrepaid) {
+      actual_payment_method = appPrepaid.payment_method;
+      amount_paid = parseFloat(appPrepaid.amount);
+      change_amount = 0;
+      delivery_voucher_path = appPrepaid.voucher_path || null;
+      mixed_payment_details = null;
+      use_ganagas_balance = false;
+      ganagas_amount = 0;
+      fise_dni = null;
     }
 
     // El responsable de TODAS las operaciones derivadas de esta entrega es el repartidor asignado,
@@ -1558,7 +1615,7 @@ const deliver = async (id, deliveryData, userId) => {
 
     // Process each detail
     for (const detail of orderDetails) {
-      const isAccesorioDetail = detail.product_type === 'ACCESORIO';
+      const isAccesorioDetail = isUnitProductType(detail.product_type);
       detail.quantity = isAccesorioDetail
         ? (parseFloat(detail.quantity) || 0)
         : (parseInt(detail.quantity) || 0);
@@ -1870,9 +1927,13 @@ const deliver = async (id, deliveryData, userId) => {
 
     // Pedido registrado a crédito, pero el cliente quedó en riesgo de cobranza
     // y el repartidor cobró con otro método: deja de ser crédito.
-    const riskPaidAtDelivery = order.is_credit &&
-      order.customer_payment_behavior === 'RIESGO' &&
-      (actual_payment_method || order.payment_method) !== 'CREDITO';
+    // Igual si el pedido ya fue pagado desde la App (verificado por Gerencia).
+    const riskPaidAtDelivery = order.is_credit && (
+      Boolean(appPrepaid) || (
+        order.customer_payment_behavior === 'RIESGO' &&
+        (actual_payment_method || order.payment_method) !== 'CREDITO'
+      )
+    );
     if (riskPaidAtDelivery) {
       await client.query('UPDATE orders SET is_credit = false WHERE id = $1', [id]);
     }
@@ -1916,7 +1977,10 @@ const deliver = async (id, deliveryData, userId) => {
     // Registrar venta en la caja del repartidor
     // Determinar método de pago efectivo para el registro
     const effectivePaymentMethod = actual_payment_method || order.payment_method;
-    const saleAmount = parseFloat(order.total) - ganagasToUse; // Total menos GANAGAS usado
+    // Pagado desde la App: se registra exactamente lo que Gerencia verificó
+    const saleAmount = appPrepaid
+      ? parseFloat(appPrepaid.amount)
+      : parseFloat(order.total) - ganagasToUse; // Total menos GANAGAS usado
 
     // Si es pago mixto, registrar cada método por separado
     if (mixed_payment_details && Array.isArray(mixed_payment_details)) {
@@ -2131,6 +2195,14 @@ const deliver = async (id, deliveryData, userId) => {
       }
     }
 
+    // Pago desde la App: marcar como aplicado a esta entrega, o anular el que
+    // nunca se envió (se cobró en la puerta). Uno OBSERVADO queda para Gerencia.
+    if (appPrepaid) {
+      await appPaymentModel.markAppliedOnDelivery(client, appPrepaid, userId);
+    } else if (appPayment?.status === 'PENDIENTE') {
+      await appPaymentModel.voidOnDelivery(client, appPayment, userId);
+    }
+
     await client.query('COMMIT');
 
     // Riesgo de cobranza: un pedido pagado en la entrega o un nuevo crédito
@@ -2170,7 +2242,8 @@ const deliver = async (id, deliveryData, userId) => {
       bonuses: bonusesGranted,
       cylinderExchanges: cylinderExchanges,
       additionalReturns: additionalReturnsProcessed,
-      payments: paymentsCreated
+      payments: paymentsCreated,
+      app_payment_applied: Boolean(appPrepaid)
     };
   } catch (error) {
     await client.query('ROLLBACK');
@@ -2239,7 +2312,7 @@ const cancel = async (id, reason, userId) => {
       for (const detail of detailsResult.rows) {
         // Usar el warehouse_id del detalle, o el principal como fallback
         const targetWarehouseId = detail.warehouse_id || mainWarehouseId;
-        const isAccesorioDetail = detail.product_type === 'ACCESORIO';
+        const isAccesorioDetail = isUnitProductType(detail.product_type);
         await inventoryService.updateStock({
           product_id: detail.product_id,
           warehouse_id: targetWarehouseId,
@@ -2967,6 +3040,7 @@ const getByDelivererWithPreregistration = async (delivererId, status = null) => 
       pu.full_name AS payment_preregistered_by_name,
       eu.full_name AS exchange_preregistered_by_name,
       ${ORDER_ORIGIN_COLUMNS},
+      ${appPaymentColumn('o')},
       COALESCE(
         (SELECT json_agg(json_build_object(
           'id', od.id,
@@ -3212,6 +3286,7 @@ const getAvailableForSelfAssign = async () => {
       c.payment_behavior AS customer_payment_behavior,
       c.risk_reason AS customer_risk_reason,
       ${ORDER_ORIGIN_COLUMNS},
+      ${appPaymentColumn('o')},
       COALESCE(
         (SELECT json_agg(json_build_object(
           'id', od.id,
@@ -3285,6 +3360,10 @@ const selfAssign = async (orderId, delivererId) => {
     throw new Error('Este pedido ya fue tomado por otro repartidor');
   }
 
+  if (await hasAppPaymentInReview(orderId)) {
+    throw new Error('Este pedido tiene un pago desde la App en verificación. Podrás tomarlo cuando Gerencia lo verifique.');
+  }
+
   // Asignar el pedido al repartidor
   const query = `
     UPDATE orders
@@ -3294,6 +3373,7 @@ const selfAssign = async (orderId, delivererId) => {
         user_id_modification = $2,
         date_time_modification = NOW()
     WHERE id = $1 AND order_status = 'CONFIRMADO' AND deliverer_id IS NULL
+      AND ${APP_PAYMENT_IN_REVIEW_SQL('orders')}
     RETURNING *
   `;
   const result = await pool.query(query, [orderId, delivererId]);
@@ -3372,7 +3452,7 @@ const softDelete = async (id, userId) => {
 
         for (const detail of detailsResult.rows) {
           const targetWarehouseId = detail.warehouse_id || mainWarehouseId;
-          const isAccesorioDetail = detail.product_type === 'ACCESORIO';
+          const isAccesorioDetail = isUnitProductType(detail.product_type);
           await inventoryService.updateStock({
             product_id: detail.product_id,
             warehouse_id: targetWarehouseId,

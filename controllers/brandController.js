@@ -1,4 +1,5 @@
 const brandModel = require('../models/brandModel');
+const { isValidProductType } = require('../utils/productTypes');
 
 /**
  * Listar marcas con filtros y paginación
@@ -64,8 +65,7 @@ const create = async (req, res) => {
       });
     }
 
-    const validProductTypes = ['BALON_GAS', 'BIDON_AGUA', 'ACCESORIO'];
-    if (product_type && !validProductTypes.includes(product_type)) {
+    if (product_type && !isValidProductType(product_type)) {
       return res.status(400).json({
         success: false,
         error: 'Tipo de producto inválido'
@@ -113,8 +113,7 @@ const update = async (req, res) => {
       });
     }
 
-    const validProductTypes = ['BALON_GAS', 'BIDON_AGUA', 'ACCESORIO'];
-    if (product_type && !validProductTypes.includes(product_type)) {
+    if (product_type && !isValidProductType(product_type)) {
       return res.status(400).json({
         success: false,
         error: 'Tipo de producto inválido'

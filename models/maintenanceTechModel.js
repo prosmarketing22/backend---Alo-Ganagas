@@ -19,8 +19,10 @@ const SERVICE_SEARCH_HAYSTACK_SQL = searchHaystackSql(
  * - Formulario del repartidor: datos para llenarlo, fotos/firma y cierre transaccional del servicio.
  * - Gerencia/Base: historial por cliente y equipo, detalle completo, reportes y seguimientos.
  *
- * Única fuente de verdad del costo de repuestos: products.cost al momento del cierre (se congela en
- * maintenance_service_parts). El stock lo mueve inventoryService.updateStock (SALIDA).
+ * Repuestos: se cobran al cliente a PRECIO DE VENTA (products.sale_price) — es lo que ve el repartidor
+ * y lo que suma subtotal/parts_cost/total_cost. El costo de compra (products.cost) se congela aparte en
+ * maintenance_service_parts.unit_cost solo como referencia de margen. El stock lo mueve
+ * inventoryService.updateStock (SALIDA).
  */
 
 const LIMA_TZ = 'America/Lima';
@@ -546,7 +548,7 @@ const validateCompletion = (payload, { type, settings, scheduleId, today }) => {
   if (actionsTaken.length < 3) errors.push('Describe las acciones realizadas');
   const recommendations = cleanMultiline(payload.recommendations, 300) || null;
 
-  // Repuestos (cantidades; el costo lo pone el catálogo)
+  // Repuestos (cantidades; el precio de venta lo pone el catálogo)
   const partsMap = new Map();
   if (type.parts_enabled && Array.isArray(payload.parts)) {
     if (payload.parts.length > MAX_PARTS) errors.push(`Máximo ${MAX_PARTS} repuestos por servicio`);
@@ -708,7 +710,7 @@ const completeTechnicalService = async (scheduleId, technicianId, payload) => {
     }
     const service = serviceRows[0];
 
-    // Repuestos: costo del catálogo + salida de inventario del almacén de repuestos
+    // Repuestos: precio de venta del catálogo + salida de inventario del almacén de repuestos
     let partsCost = 0;
     const partsSaved = [];
     if (data.parts.length) {
@@ -752,13 +754,14 @@ const completeTechnicalService = async (scheduleId, technicianId, payload) => {
         await client.query('UPDATE inventory_movements SET maintenance_service_id = $1 WHERE id = $2', [service.id, movement.id]);
 
         const unitCost = round2(product.cost);
-        const subtotal = round2(unitCost * part.quantity);
+        const unitPrice = round2(product.sale_price);
+        const subtotal = round2(unitPrice * part.quantity);
         partsCost = round2(partsCost + subtotal);
         await client.query(`
           INSERT INTO maintenance_service_parts
             (service_id, product_id, product_name, unit_name, quantity, unit_cost, unit_price, subtotal, warehouse_id, inventory_movement_id)
           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-        `, [service.id, product.id, product.name, product.unit_name, part.quantity, unitCost, round2(product.sale_price), subtotal, warehouse.id, movement.id]);
+        `, [service.id, product.id, product.name, product.unit_name, part.quantity, unitCost, unitPrice, subtotal, warehouse.id, movement.id]);
         partsSaved.push({ name: product.name, quantity: part.quantity, subtotal });
       }
     }

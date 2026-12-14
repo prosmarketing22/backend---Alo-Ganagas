@@ -38,7 +38,7 @@ const getAll = async (req, res) => {
   try {
     const {
       page, limit, sort, customer_type, loyalty_level, status, search, has_debt, follow_up,
-      payment_behavior, payment_condition, registered_by, date_from, date_to
+      payment_behavior, payment_condition, registered_by, date_from, date_to, app_status
     } = req.query;
 
     if ((date_from && !DATE_REGEX.test(date_from)) || (date_to && !DATE_REGEX.test(date_to))) {
@@ -59,7 +59,8 @@ const getAll = async (req, res) => {
       payment_condition,
       registered_by,
       date_from,
-      date_to
+      date_to,
+      app_status
     });
 
     res.json({

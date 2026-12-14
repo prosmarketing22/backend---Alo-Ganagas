@@ -343,6 +343,38 @@ const ensureExists = async (productId, warehouseId) => {
   return result.rows[0];
 };
 
+/**
+ * Refleja en el stock por almacén los datos editados del producto SIN tocar cantidades:
+ *  - crea la fila del almacén asignado si aún no existe (con stock 0 y el estado del producto),
+ *  - copia el stock mínimo a la fila de ese almacén,
+ *  - si el estado cambió (applyStatusToAll), lo copia a TODAS las filas del producto.
+ * Las cantidades solo cambian con movimientos de inventario (inventoryService.updateStock),
+ * que dejan registro y recalculan el stock global (products.available_stock = suma).
+ */
+const syncProductSettings = async (productId, warehouseId, { minimum_stock, status, applyStatusToAll = false } = {}) => {
+  const minimum = minimum_stock === undefined || minimum_stock === null || minimum_stock === ''
+    ? null
+    : minimum_stock;
+
+  if (warehouseId) {
+    await pool.query(`
+      INSERT INTO product_warehouse_stock (product_id, warehouse_id, available_stock, minimum_stock, status, updated_at)
+      VALUES ($1, $2, 0, COALESCE($3::numeric, 5), COALESCE($4::varchar, 'active'), NOW())
+      ON CONFLICT (product_id, warehouse_id)
+      DO UPDATE SET
+        minimum_stock = COALESCE($3::numeric, product_warehouse_stock.minimum_stock),
+        updated_at = NOW()
+    `, [productId, warehouseId, minimum, status || null]);
+  }
+
+  if (applyStatusToAll && status) {
+    await pool.query(
+      'UPDATE product_warehouse_stock SET status = $1, updated_at = NOW() WHERE product_id = $2 AND status IS DISTINCT FROM $1',
+      [status, productId]
+    );
+  }
+};
+
 module.exports = {
   getAll,
   getByProductAndWarehouse,
@@ -351,5 +383,6 @@ module.exports = {
   upsert,
   updateStock,
   incrementStock,
-  ensureExists
+  ensureExists,
+  syncProductSettings
 };

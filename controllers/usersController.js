@@ -1,5 +1,6 @@
 const bcrypt = require('bcrypt');
 const usersModel = require('../models/usersModel');
+const passwordVault = require('../models/customerPasswordVault');
 
 /**
  * GET /api/users
@@ -143,6 +144,15 @@ const update = async (req, res) => {
     }
 
     const user = await usersModel.update(id, updateData, req.user?.id);
+    if (password) {
+      // Si el usuario es un cliente, guarda la copia cifrada que se envía en su acceso a la App
+      await passwordVault.rememberQuietly(null, {
+        userId: Number(id),
+        plain: password,
+        actorId: req.user?.id,
+        source: passwordVault.SOURCES.USUARIOS
+      });
+    }
 
     res.json({
       success: true,

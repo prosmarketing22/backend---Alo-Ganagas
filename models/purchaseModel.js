@@ -9,9 +9,11 @@ const {
   CONTAINER_TYPES,
   MAX_CREDIT_DAYS,
   MIXED_BATCH_PREFIX,
+  SUPPLIER_BATCH_PREFIX,
   getDocumentLabel
 } = require('../utils/purchaseConstants');
 const { MIXED_METHOD, parseMixedPaymentDetails } = require('../utils/mixedPayment');
+const { voucherForMethod } = require('../utils/purchaseVouchers');
 
 /**
  * COMPRAS A PROVEEDORES Y CUENTAS POR PAGAR
@@ -23,6 +25,7 @@ const { MIXED_METHOD, parseMixedPaymentDetails } = require('../utils/mixedPaymen
  *  3. El intercambio de envases con el proveedor (supplier_loans → "Préstamos Proveedores").
  *  4. El pago al contado o el adelanto de una compra a crédito (purchase_payments), con uno o
  *     varios métodos: el pago mixto se guarda como una fila por método con el mismo código PM-….
+ *     Cada pago puede llevar su comprobante (voucher_path: Yape, Plin, transferencia…).
  *
  * Lo pagado, el saldo y el estado (Pendiente / Parcial / Pagado / Vencido) se calculan siempre
  * desde purchase_payments: no hay totales duplicados que se puedan desincronizar.
@@ -279,6 +282,7 @@ const getById = async (id, client = pool) => {
     SELECT
       pp.id, pp.purchase_id, to_char(pp.payment_date, 'YYYY-MM-DD') AS payment_date,
       pp.amount, pp.payment_method, pp.operation_number, pp.notes, pp.batch_code, pp.is_initial,
+      pp.voucher_path,
       pp.status, pp.annul_reason, pp.annulled_at, annul_user.full_name AS annulled_by_name,
       pp.date_time_registration, reg_user.full_name AS registered_by_name
     FROM purchase_payments pp
@@ -427,7 +431,7 @@ const getPayments = async (filters = {}) => {
     SELECT
       pp.id, pp.purchase_id, to_char(pp.payment_date, 'YYYY-MM-DD') AS payment_date, pp.amount,
       pp.payment_method, pp.operation_number, pp.notes, pp.batch_code, pp.is_initial, pp.status,
-      pp.annul_reason, pp.annulled_at, annul_user.full_name AS annulled_by_name,
+      pp.voucher_path, pp.annul_reason, pp.annulled_at, annul_user.full_name AS annulled_by_name,
       pp.date_time_registration, reg_user.full_name AS registered_by_name,
       pu.purchase_number, pu.document_type, pu.document_number, pu.payment_condition,
       pu.status AS purchase_status, pu.supplier_id,
@@ -598,7 +602,7 @@ const buildInitialPaymentParts = (data, initialPayment, condition) => {
 // Registrar compra
 // ------------------------------------------------------------------
 
-const create = async (data, userId) => {
+const create = async (data, userId, vouchers = {}) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -725,11 +729,11 @@ const create = async (data, userId) => {
       await client.query(`
         INSERT INTO purchase_payments (
           purchase_id, payment_date, amount, payment_method, operation_number, notes,
-          batch_code, is_initial, status, user_id_registration
-        ) VALUES ($1, $2::date, $3, $4, $5, $6, $7, TRUE, 'active', $8)
+          batch_code, is_initial, status, user_id_registration, voucher_path
+        ) VALUES ($1, $2::date, $3, $4, $5, $6, $7, TRUE, 'active', $8, $9)
       `, [
         purchaseId, header.purchaseDate, part.amount, part.method, part.operationNumber,
-        paymentNote, mixedBatchCode, userId
+        paymentNote, mixedBatchCode, userId, voucherForMethod(vouchers, part.method, paymentParts.length === 1)
       ]);
     }
 
@@ -813,7 +817,7 @@ const getActivePaid = async (client, purchaseId) => {
   return toMoney(rows[0].paid);
 };
 
-const addPayment = async (purchaseId, data, userId) => {
+const addPayment = async (purchaseId, data, userId, vouchers = {}) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -839,9 +843,13 @@ const addPayment = async (purchaseId, data, userId) => {
 
     await client.query(`
       INSERT INTO purchase_payments (
-        purchase_id, payment_date, amount, payment_method, operation_number, notes, status, user_id_registration
-      ) VALUES ($1, $2::date, $3, $4, $5, $6, 'active', $7)
-    `, [purchaseId, paymentDate, amount, data.payment_method, cleanText(data.operation_number, 60), cleanText(data.notes, 255), userId]);
+        purchase_id, payment_date, amount, payment_method, operation_number, notes, status,
+        user_id_registration, voucher_path
+      ) VALUES ($1, $2::date, $3, $4, $5, $6, 'active', $7, $8)
+    `, [
+      purchaseId, paymentDate, amount, data.payment_method, cleanText(data.operation_number, 60),
+      cleanText(data.notes, 255), userId, voucherForMethod(vouchers, data.payment_method, true)
+    ]);
 
     await client.query('COMMIT');
     return getById(purchaseId);
@@ -857,7 +865,7 @@ const addPayment = async (purchaseId, data, userId) => {
  * Pago a un proveedor que se aplica a sus compras pendientes, de la más antigua a la más nueva
  * (primero las que vencen antes). Cada parte queda como un pago de esa compra con el mismo código.
  */
-const paySupplier = async (data, userId) => {
+const paySupplier = async (data, userId, vouchers = {}) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -893,7 +901,9 @@ const paySupplier = async (data, userId) => {
       throw new PurchaseError(`El pago (S/ ${amount.toFixed(2)}) supera la deuda con el proveedor (S/ ${totalBalance.toFixed(2)})`);
     }
 
-    const batchCode = `PG-${Date.now().toString(36).toUpperCase()}`;
+    const batchCode = `${SUPPLIER_BATCH_PREFIX}${Date.now().toString(36).toUpperCase()}`;
+    // Es una sola transferencia/depósito: todas las partes llevan el mismo comprobante
+    const voucherPath = voucherForMethod(vouchers, data.payment_method, true);
     const allocations = [];
     let remaining = amount;
     for (const purchase of pending) {
@@ -902,10 +912,10 @@ const paySupplier = async (data, userId) => {
       await client.query(`
         INSERT INTO purchase_payments (
           purchase_id, payment_date, amount, payment_method, operation_number, notes, batch_code,
-          status, user_id_registration
-        ) VALUES ($1, $2::date, $3, $4, $5, $6, $7, 'active', $8)
+          status, user_id_registration, voucher_path
+        ) VALUES ($1, $2::date, $3, $4, $5, $6, $7, 'active', $8, $9)
       `, [purchase.id, paymentDate, part, data.payment_method, cleanText(data.operation_number, 60),
-        cleanText(data.notes, 255), batchCode, userId]);
+        cleanText(data.notes, 255), batchCode, userId, voucherPath]);
       allocations.push({ purchase_id: purchase.id, purchase_number: purchase.purchase_number, amount: part });
       remaining = round2(remaining - part);
     }
@@ -944,6 +954,67 @@ const annulPayment = async (paymentId, reason, userId) => {
 
     await client.query('COMMIT');
     return getById(payment.purchase_id);
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+};
+
+/**
+ * Adjunta (o cambia) el comprobante de un pago ya registrado. Un pago al proveedor repartido
+ * entre varias compras (PG-…) es una sola operación: el comprobante queda en todas sus partes.
+ * Devuelve la compra actualizada y los comprobantes reemplazados que ya ningún pago usa
+ * (el controlador los borra de S3 después del COMMIT).
+ */
+const attachPaymentVoucher = async (paymentId, voucherPath, userId) => {
+  if (!voucherPath) throw new PurchaseError('Adjunta la imagen o el PDF del comprobante');
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const payment = (await client.query(`
+      SELECT pp.id, pp.status, pp.purchase_id, pp.batch_code, pu.status AS purchase_status
+      FROM purchase_payments pp JOIN purchases pu ON pu.id = pp.purchase_id
+      WHERE pp.id = $1 FOR UPDATE OF pp
+    `, [paymentId])).rows[0];
+    if (!payment) throw new PurchaseError('Pago no encontrado', 404);
+    if (payment.status !== 'active' || payment.purchase_status !== 'ACTIVA') {
+      throw new PurchaseError('No se puede adjuntar un comprobante a un pago anulado', 409);
+    }
+
+    const sharedBatch = Boolean(payment.batch_code && payment.batch_code.startsWith(SUPPLIER_BATCH_PREFIX));
+    const { rows: targets } = await client.query(`
+      SELECT id, voucher_path FROM purchase_payments
+      WHERE ${sharedBatch ? 'batch_code = $1' : 'id = $1'}
+      FOR UPDATE
+    `, [sharedBatch ? payment.batch_code : paymentId]);
+    const targetIds = targets.map(row => row.id);
+
+    await client.query(
+      'UPDATE purchase_payments SET voucher_path = $2 WHERE id = ANY($1::int[])',
+      [targetIds, voucherPath]
+    );
+
+    // Comprobantes anteriores que ya no usa ningún pago
+    const previous = [...new Set(targets.map(row => row.voucher_path).filter(p => p && p !== voucherPath))];
+    let replacedVouchers = [];
+    if (previous.length) {
+      const { rows: stillUsed } = await client.query(
+        'SELECT DISTINCT voucher_path FROM purchase_payments WHERE voucher_path = ANY($1::varchar[])',
+        [previous]
+      );
+      const used = new Set(stillUsed.map(row => row.voucher_path));
+      replacedVouchers = previous.filter(p => !used.has(p));
+    }
+
+    await client.query('COMMIT');
+    return {
+      purchase: await getById(payment.purchase_id),
+      updatedCount: targetIds.length,
+      replacedVouchers
+    };
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
@@ -1056,5 +1127,6 @@ module.exports = {
   addPayment,
   paySupplier,
   annulPayment,
+  attachPaymentVoucher,
   annul
 };

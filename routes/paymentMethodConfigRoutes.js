@@ -3,6 +3,7 @@ const router = express.Router();
 const multer = require('multer');
 const paymentMethodConfigController = require('../controllers/paymentMethodConfigController');
 const authMiddleware = require('../middleware/authMiddleware');
+const verificarRol = require('../middleware/verificarRol');
 
 // Almacenamiento en memoria (se sube a S3 en el controller)
 const storage = multer.memoryStorage();
@@ -30,18 +31,20 @@ router.use(authMiddleware);
 // Rutas públicas para repartidores (obtener métodos activos)
 router.get('/active', paymentMethodConfigController.getActivePaymentMethods);
 
-// Rutas para gerente (configuración)
-router.get('/', paymentMethodConfigController.getAllConfigs);
-router.get('/:type', paymentMethodConfigController.getConfigByType);
-router.patch('/:id/toggle', paymentMethodConfigController.toggleMethodActive);
+// Configuración: SOLO GERENTE. Los números de Yape/Plin, los QR y las cuentas
+// bancarias se muestran al cliente para que pague: nadie más debe poder cambiarlos.
+const soloGerente = verificarRol('GERENTE');
+router.get('/', soloGerente, paymentMethodConfigController.getAllConfigs);
+router.get('/:type', soloGerente, paymentMethodConfigController.getConfigByType);
+router.patch('/:id/toggle', soloGerente, paymentMethodConfigController.toggleMethodActive);
 
 // Rutas para billeteras móviles (Yape/Plin)
-router.put('/mobile-wallet/:configId', paymentMethodConfigController.updateMobileWalletConfig);
-router.post('/upload-qr/:configId', upload.single('qr_image'), paymentMethodConfigController.uploadQrImage);
+router.put('/mobile-wallet/:configId', soloGerente, paymentMethodConfigController.updateMobileWalletConfig);
+router.post('/upload-qr/:configId', soloGerente, upload.single('qr_image'), paymentMethodConfigController.uploadQrImage);
 
 // Rutas para cuentas bancarias
-router.post('/bank-accounts/:configId', paymentMethodConfigController.createBankAccount);
-router.put('/bank-accounts/:id', paymentMethodConfigController.updateBankAccount);
-router.delete('/bank-accounts/:id', paymentMethodConfigController.deleteBankAccount);
+router.post('/bank-accounts/:configId', soloGerente, paymentMethodConfigController.createBankAccount);
+router.put('/bank-accounts/:id', soloGerente, paymentMethodConfigController.updateBankAccount);
+router.delete('/bank-accounts/:id', soloGerente, paymentMethodConfigController.deleteBankAccount);
 
 module.exports = router;

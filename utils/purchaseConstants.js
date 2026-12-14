@@ -26,8 +26,10 @@ const SUPPLIER_PAYMENT_METHODS = {
 };
 
 // Código que agrupa las partes de un pago mixto (purchase_payments.batch_code).
-// Los pagos FIFO al proveedor usan "PG-".
 const MIXED_BATCH_PREFIX = 'PM-';
+// Pago al proveedor repartido entre sus compras pendientes (FIFO): una sola operación real,
+// así que todas sus partes comparten el mismo comprobante.
+const SUPPLIER_BATCH_PREFIX = 'PG-';
 
 // Estados de pago (derivados de los pagos, nunca guardados)
 const PAYMENT_STATUSES = ['PENDIENTE', 'PARCIAL', 'PAGADO', 'VENCIDO', 'ANULADA'];
@@ -48,6 +50,7 @@ module.exports = {
   PAYMENT_CONDITIONS,
   SUPPLIER_PAYMENT_METHODS,
   MIXED_BATCH_PREFIX,
+  SUPPLIER_BATCH_PREFIX,
   PAYMENT_STATUSES,
   CONTAINER_TYPES,
   MAX_CREDIT_DAYS,

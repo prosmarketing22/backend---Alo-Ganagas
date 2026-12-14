@@ -5,6 +5,7 @@
 
 const pool = require('../config/db');
 const notificationService = require('./notificationService');
+const { isUnitProductType } = require('../utils/productTypes');
 
 /**
  * Obtener valor de configuracion
@@ -185,8 +186,8 @@ const processOrderBonuses = async (orderId, userId, client) => {
     const totalBonus = productPoints * detail.quantity;
     totalStartupBonus += totalBonus;
 
-    // Accesorios y bidones para comision del patrocinador
-    if (detail.product_type === 'ACCESORIO' || detail.product_type === 'BIDON_AGUA') {
+    // Accesorios, limpieza del hogar y bidones para comision del patrocinador
+    if (isUnitProductType(detail.product_type) || detail.product_type === 'BIDON_AGUA') {
       totalAccessoryBonus += totalBonus;
     }
   }

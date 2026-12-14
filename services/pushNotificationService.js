@@ -34,6 +34,7 @@ const getUserRoleCode = async (userId) => {
 const buildTargetPath = (roleCode, { reference_type, reference_id, notification_type }) => {
   if (roleCode === 'CLIENTE') {
     if (reference_type === 'order' && reference_id) return `/portal/orders/${reference_id}`;
+    if (reference_type === 'home_service' && reference_id) return `/portal/services/requests/${reference_id}`;
     if (notification_type === 'GANAGAS') return '/portal/ganagas';
     if (notification_type === 'MANTENIMIENTO') return '/portal/notifications';
     if (notification_type === 'REFERIDO') return '/portal/referrals';
@@ -42,6 +43,7 @@ const buildTargetPath = (roleCode, { reference_type, reference_id, notification_
   if (roleCode === 'REPARTIDOR') {
     if (reference_type === 'order') return '/repartidor/entregas';
     if (reference_type === 'maintenance_request') return '/repartidor/mantenimiento';
+    if (reference_type === 'home_service' && reference_id) return `/repartidor/servicios/${reference_id}`;
     return '/repartidor/notificaciones';
   }
   return null;

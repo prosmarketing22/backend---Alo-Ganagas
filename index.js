@@ -70,6 +70,16 @@ const collectionRoutes = require('./routes/collectionRoutes');
 const emailSettingsRoutes = require('./routes/emailSettingsRoutes');
 const emailSettingsModel = require('./models/emailSettingsModel');
 const passwordResetModel = require('./models/passwordResetModel');
+const appPaymentRoutes = require('./routes/appPaymentRoutes');
+const appPaymentSchema = require('./models/appPaymentSchema');
+const tutorialRoutes = require('./routes/tutorialRoutes');
+const tutorialSchema = require('./models/tutorialSchema');
+const customerKitchenBalloonModel = require('./models/customerKitchenBalloonModel');
+const productTypeSchema = require('./models/productTypeSchema');
+const homeServiceRoutes = require('./routes/homeServiceRoutes');
+const homeServiceSchema = require('./models/homeServiceSchema');
+const appAccessRoutes = require('./routes/appAccessRoutes');
+const appAccessSchema = require('./models/appAccessSchema');
 
 const app = express();
 const server = http.createServer(app);
@@ -116,15 +126,34 @@ app.get('/uploads/{*key}', async (req, res) => {
       : req.params.key;
     if (!key) return res.status(400).json({ error: 'Ruta de archivo no especificada' });
 
-    const s3Response = await s3Service.getFile(key);
+    // Range (p. ej. "bytes=0-"): el reproductor de video pide el archivo por partes
+    // para empezar rápido y poder adelantar. Sin Range se envía completo, como antes.
+    const range = typeof req.headers.range === 'string' && /^bytes=\d*-\d*$/.test(req.headers.range)
+      ? req.headers.range
+      : undefined;
+    const s3Response = await s3Service.getFile(key, range);
     if (s3Response.ContentType) {
       res.setHeader('Content-Type', s3Response.ContentType);
     }
+    res.setHeader('Accept-Ranges', 'bytes');
+    if (s3Response.ContentLength !== undefined) {
+      res.setHeader('Content-Length', s3Response.ContentLength);
+    }
+    if (range && s3Response.ContentRange) {
+      res.status(206);
+      res.setHeader('Content-Range', s3Response.ContentRange);
+    }
     res.setHeader('Cache-Control', 'public, max-age=86400');
+    // Si el navegador corta la descarga (al adelantar un video), se libera la conexión con S3
+    res.on('close', () => s3Response.Body.destroy?.());
+    s3Response.Body.on('error', () => res.destroy());
     s3Response.Body.pipe(res);
   } catch (error) {
     if (error.name === 'NoSuchKey' || error.$metadata?.httpStatusCode === 404) {
       return res.status(404).json({ error: 'Archivo no encontrado' });
+    }
+    if (error.name === 'InvalidRange' || error.$metadata?.httpStatusCode === 416) {
+      return res.status(416).json({ error: 'Rango no válido' });
     }
     console.error('Error sirviendo archivo desde S3:', error.message);
     res.status(500).json({ error: 'Error al obtener el archivo' });
@@ -267,6 +296,19 @@ app.use('/api/collections', collectionRoutes);
 // Correo de envío (SMTP) para la recuperación de contraseña (solo GERENTE)
 app.use('/api/email-settings', emailSettingsRoutes);
 
+// Pagos de pedidos desde la App del cliente (Yape / Plin / transferencia) y su verificación por Gerencia
+app.use('/api/app-payments', appPaymentRoutes);
+
+// Videotutoriales y Beneficios: lectura para el cliente, administración solo GERENTE
+app.use('/api/tutorials', tutorialRoutes);
+
+// Servicios a domicilio (Lavado de Cocina): solicitud del cliente, coordinación de Base/Gerencia,
+// atención del trabajador, pagos a caja y reportes. Tarifas solo GERENTE.
+app.use('/api/home-services', homeServiceRoutes);
+
+// Acceso a la App por WhatsApp: plantillas (GERENTE), envío/reenvío e historial (GERENTE y BASE)
+app.use('/api/app-access', appAccessRoutes);
+
 // ========================================
 // RUTA DE PRUEBA
 // ========================================
@@ -389,7 +431,19 @@ const ensureCreditRiskSchema = async () => {
   }
 };
 
-ensureCustomerServiceSchema()
+// Migración automática: categorías de producto (CHECK de products/brands.product_type).
+// Va primero: es independiente y el registro de productos/marcas de la categoría
+// nueva (Limpieza del hogar) depende de ella.
+const ensureProductTypeSchema = async () => {
+  try {
+    await productTypeSchema.ensureSchema();
+  } catch (err) {
+    console.error('Error en migración de categorías de producto (product_type):', err.message);
+  }
+};
+
+ensureProductTypeSchema()
+  .then(ensureCustomerServiceSchema)
   .then(ensureCustomerProfileSchema)
   .then(ensurePurchaseSchema)
   .then(ensureCreditRiskSchema)
@@ -442,6 +496,48 @@ ensureCustomerServiceSchema()
       await passwordResetModel.ensureSchema();
     } catch (err) {
       console.error('Error en migración de recuperación de contraseña (email_settings / password_reset_tokens):', err.message);
+    }
+  })
+  // Pagos desde la App del cliente: app_payments (+ historial), interruptor general y
+  // payment_method_configs.app_enabled. Las consultas de pedidos y la entrega los leen.
+  .then(async () => {
+    try {
+      await appPaymentSchema.ensureSchema();
+    } catch (err) {
+      console.error('Error en migración de pagos desde la App (app_payments):', err.message);
+    }
+  })
+  // Videotutoriales y Beneficios: secciones y contenidos que publica Gerencia para la App.
+  .then(async () => {
+    try {
+      await tutorialSchema.ensureSchema();
+    } catch (err) {
+      console.error('Error en migración de videotutoriales (tutorial_sections / tutorials):', err.message);
+    }
+  })
+  // Balones que usa cada cliente por cocina (etiqueta «BALÓN QUE USAS» en la tienda de la App).
+  .then(async () => {
+    try {
+      await customerKitchenBalloonModel.ensureSchema();
+    } catch (err) {
+      console.error('Error en migración de balones por cocina (customer_kitchen_balloons):', err.message);
+    }
+  })
+  // Acceso a la App por WhatsApp: plantillas, envíos y users.first_login_at (cuenta activada).
+  // El listado de clientes lee estas tablas: el servidor espera a que termine.
+  .then(async () => {
+    try {
+      await appAccessSchema.ensureSchema();
+    } catch (err) {
+      console.error('Error en migración del acceso a la App (app_access_* / first_login_at):', err.message);
+    }
+  })
+  // Servicios a domicilio (Lavado de Cocina): tarifas, solicitudes, historial y pagos.
+  .then(async () => {
+    try {
+      await homeServiceSchema.ensureSchema();
+    } catch (err) {
+      console.error('Error en migración de servicios a domicilio (home_service_*):', err.message);
     }
   })
   .then(() => server.listen(PORT, () => {

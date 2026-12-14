@@ -3,6 +3,7 @@ const router = express.Router();
 const customerController = require('../controllers/customerController');
 const customerInsightController = require('../controllers/customerInsightController');
 const specialPriceController = require('../controllers/specialPriceController');
+const customerKitchenBalloonController = require('../controllers/customerKitchenBalloonController');
 const verificarToken = require('../middleware/authMiddleware');
 const { verificarRoles } = require('../middleware/rolMiddleware');
 
@@ -58,5 +59,13 @@ router.post('/:id/prices', verificarToken, verificarRoles('GERENTE', 'BASE'), sp
 router.put('/:id/prices', verificarToken, verificarRoles('GERENTE', 'BASE'), specialPriceController.upsert);
 router.put('/:id/prices/:priceId', verificarToken, verificarRoles('GERENTE', 'BASE'), specialPriceController.update);
 router.delete('/:id/prices/:priceId', verificarToken, verificarRoles('GERENTE'), specialPriceController.remove);
+
+// =========================================
+// BALONES QUE USA EL CLIENTE, POR COCINA
+// (etiqueta «BALÓN QUE USAS» en la tienda de la App; solo Gerencia los configura)
+// =========================================
+
+router.get('/:id/kitchen-balloons', ...staffOnly, customerKitchenBalloonController.getByCustomer);
+router.put('/:id/kitchen-balloons', verificarToken, verificarRoles('GERENTE'), customerKitchenBalloonController.replace);
 
 module.exports = router;

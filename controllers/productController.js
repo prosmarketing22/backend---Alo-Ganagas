@@ -2,6 +2,7 @@ const productModel = require('../models/productModel');
 const productWarehouseStockModel = require('../models/productWarehouseStockModel');
 const path = require('path');
 const s3Service = require('../services/s3Service');
+const { PRODUCT_TYPES, isValidProductType, isUnitProductType } = require('../utils/productTypes');
 
 /**
  * Listar productos con filtros y paginación
@@ -197,11 +198,10 @@ const create = async (req, res) => {
       });
     }
 
-    const validProductTypes = ['BALON_GAS', 'BIDON_AGUA', 'ACCESORIO'];
-    if (!validProductTypes.includes(product_type)) {
+    if (!isValidProductType(product_type)) {
       return res.status(400).json({
         success: false,
-        error: 'Tipo de producto inválido. Valores permitidos: BALON_GAS, BIDON_AGUA, ACCESORIO'
+        error: `Tipo de producto inválido. Valores permitidos: ${PRODUCT_TYPES.join(', ')}`
       });
     }
 
@@ -271,7 +271,7 @@ const create = async (req, res) => {
       balloon_type,
       brand_id,
       warehouse_id,
-      unit_id: product_type === 'ACCESORIO' ? unit_id : null,
+      unit_id: isUnitProductType(product_type) ? unit_id : null,
       capacity,
       sale_price,
       cost,
@@ -326,12 +326,11 @@ const update = async (req, res) => {
       sale_price,
       cost,
       container_price,
-      available_stock,
       minimum_stock,
       puntos_cliente,
       is_exchangeable,
       status
-    } = req.body;
+    } = req.body; // available_stock se ignora: el stock cambia solo con movimientos de inventario
 
     const existing = await productModel.getById(id);
     if (!existing) {
@@ -343,8 +342,7 @@ const update = async (req, res) => {
 
     // Validaciones si se están actualizando campos críticos
     if (product_type !== undefined) {
-      const validProductTypes = ['BALON_GAS', 'BIDON_AGUA', 'ACCESORIO'];
-      if (!validProductTypes.includes(product_type)) {
+      if (!isValidProductType(product_type)) {
         return res.status(400).json({
           success: false,
           error: 'Tipo de producto inválido'
@@ -414,12 +412,14 @@ const update = async (req, res) => {
       balloon_type,
       brand_id,
       warehouse_id,
-      unit_id: finalProductType === 'ACCESORIO' ? unit_id : null,
+      unit_id: isUnitProductType(finalProductType) ? unit_id : null,
       capacity,
       sale_price,
       cost,
       container_price,
-      available_stock,
+      // El stock NO se edita aquí: products.available_stock es la suma de los almacenes y
+      // solo cambia con movimientos de inventario (entrada, salida, ajuste, transferencia).
+      // Antes se reescribía el almacén asignado con el stock global y se inflaba el total.
       minimum_stock,
       puntos_cliente,
       is_exchangeable,
@@ -427,17 +427,14 @@ const update = async (req, res) => {
       image_path
     }, userId);
 
-    // Sincronizar stock en product_warehouse_stock
+    // Reflejar mínimo y estado en product_warehouse_stock, sin tocar cantidades
     const finalWarehouseId = warehouse_id !== undefined ? warehouse_id : existing.warehouse_id;
-    if (finalWarehouseId && product.id) {
-      const finalAvailableStock = available_stock !== undefined ? available_stock : existing.available_stock;
-      const finalMinimumStock = minimum_stock !== undefined ? minimum_stock : existing.minimum_stock;
+    if (product.id) {
       const finalStatus = status !== undefined ? status : existing.status;
-
-      await productWarehouseStockModel.upsert(product.id, finalWarehouseId, {
-        available_stock: finalAvailableStock || 0,
-        minimum_stock: finalMinimumStock || 5,
-        status: finalStatus || 'active'
+      await productWarehouseStockModel.syncProductSettings(product.id, finalWarehouseId || null, {
+        minimum_stock: minimum_stock !== undefined ? minimum_stock : existing.minimum_stock,
+        status: finalStatus,
+        applyStatusToAll: status !== undefined && status !== existing.status
       });
     }
 

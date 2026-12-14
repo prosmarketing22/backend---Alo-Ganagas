@@ -86,6 +86,8 @@ const ensureSchema = async () => {
         date_time_registration TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `);
+    // Comprobante del pago (captura de Yape/Plin, voucher de transferencia o depósito) guardado en S3
+    await client.query('ALTER TABLE purchase_payments ADD COLUMN IF NOT EXISTS voucher_path VARCHAR(500)');
     await client.query('CREATE INDEX IF NOT EXISTS idx_purchase_payments_purchase ON purchase_payments (purchase_id)');
     await client.query('CREATE INDEX IF NOT EXISTS idx_purchase_payments_date ON purchase_payments (payment_date DESC, id DESC)');
 

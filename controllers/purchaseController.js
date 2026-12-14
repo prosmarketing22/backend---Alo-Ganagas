@@ -1,4 +1,5 @@
 const purchaseModel = require('../models/purchaseModel');
+const { withUploadedVouchers, removeVouchers } = require('../utils/purchaseVouchers');
 
 /**
  * Responde un error: los de validación (PurchaseError) con su estado y mensaje;
@@ -18,6 +19,22 @@ const sendError = (res, error, fallbackMessage) => {
 const parseId = (value) => {
   const id = parseInt(value, 10);
   return Number.isInteger(id) && id > 0 ? id : null;
+};
+
+/**
+ * Datos de la petición. Con comprobantes llega como multipart: los datos van en el campo
+ * "payload" (JSON) y los archivos en voucher_<METODO>; sin comprobantes llega como JSON normal.
+ */
+const readPayload = (req) => {
+  const body = req.body || {};
+  if (typeof body.payload !== 'string') return body;
+  try {
+    const parsed = JSON.parse(body.payload);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  } catch {
+    // cae al error de abajo
+  }
+  throw new purchaseModel.PurchaseError('Los datos del pago no son válidos');
 };
 
 const getAll = async (req, res) => {
@@ -52,7 +69,10 @@ const getById = async (req, res) => {
 
 const create = async (req, res) => {
   try {
-    const purchase = await purchaseModel.create(req.body || {}, req.user?.id || null);
+    const data = readPayload(req);
+    const purchase = await withUploadedVouchers(req.files, 'compra', (vouchers) => (
+      purchaseModel.create(data, req.user?.id || null, vouchers)
+    ));
     res.status(201).json({
       success: true,
       data: purchase,
@@ -89,7 +109,10 @@ const addPayment = async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return res.status(400).json({ success: false, error: 'ID de compra inválido' });
   try {
-    const purchase = await purchaseModel.addPayment(id, req.body || {}, req.user?.id || null);
+    const data = readPayload(req);
+    const purchase = await withUploadedVouchers(req.files, `compra_${id}`, (vouchers) => (
+      purchaseModel.addPayment(id, data, req.user?.id || null, vouchers)
+    ));
     res.status(201).json({ success: true, data: purchase, message: 'Pago registrado' });
   } catch (error) {
     sendError(res, error, 'Error al registrar el pago');
@@ -98,7 +121,11 @@ const addPayment = async (req, res) => {
 
 const paySupplier = async (req, res) => {
   try {
-    const result = await purchaseModel.paySupplier(req.body || {}, req.user?.id || null);
+    const data = readPayload(req);
+    const supplierId = parseId(data.supplier_id) || 'sin';
+    const result = await withUploadedVouchers(req.files, `proveedor_${supplierId}`, (vouchers) => (
+      purchaseModel.paySupplier(data, req.user?.id || null, vouchers)
+    ));
     res.status(201).json({ success: true, data: result, message: 'Pago al proveedor registrado' });
   } catch (error) {
     sendError(res, error, 'Error al registrar el pago al proveedor');
@@ -113,6 +140,32 @@ const annulPayment = async (req, res) => {
     res.json({ success: true, data: purchase, message: 'Pago anulado' });
   } catch (error) {
     sendError(res, error, 'Error al anular el pago');
+  }
+};
+
+/**
+ * POST /api/purchases/payments/:paymentId/voucher (campo "voucher")
+ * Adjunta o cambia el comprobante de un pago ya registrado.
+ */
+const attachPaymentVoucher = async (req, res) => {
+  const id = parseId(req.params.paymentId);
+  if (!id) return res.status(400).json({ success: false, error: 'ID de pago inválido' });
+  const files = (req.files || []).filter(file => file.fieldname === 'voucher').slice(0, 1);
+  if (!files.length) return res.status(400).json({ success: false, error: 'Adjunta la imagen o el PDF del comprobante' });
+  try {
+    const result = await withUploadedVouchers(files, `pago_${id}`, (vouchers) => (
+      purchaseModel.attachPaymentVoucher(id, vouchers['*'], req.user?.id || null)
+    ));
+    // El comprobante anterior ya no lo usa ningún pago: se borra de S3
+    await removeVouchers(result.replacedVouchers);
+    res.json({
+      success: true,
+      data: result.purchase,
+      updated: result.updatedCount,
+      message: result.replacedVouchers.length ? 'Comprobante cambiado' : 'Comprobante adjuntado'
+    });
+  } catch (error) {
+    sendError(res, error, 'Error al adjuntar el comprobante');
   }
 };
 
@@ -144,6 +197,7 @@ module.exports = {
   addPayment,
   paySupplier,
   annulPayment,
+  attachPaymentVoucher,
   getPayables,
   getPayments
 };

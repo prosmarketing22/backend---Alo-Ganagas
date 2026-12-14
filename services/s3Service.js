@@ -1,3 +1,4 @@
+const fs = require('fs');
 const { PutObjectCommand, GetObjectCommand, DeleteObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
 const { s3Client, S3_BUCKET } = require('../config/s3');
 
@@ -18,13 +19,35 @@ const uploadFile = async (key, buffer, contentType) => {
 };
 
 /**
+ * Subir a S3 un archivo que está en disco, por stream (sin cargarlo en memoria).
+ * Pensado para archivos grandes, como los videos de los tutoriales.
+ * @param {string} key - Ruta/key en S3
+ * @param {string} filePath - Ruta del archivo temporal
+ * @param {string} contentType - MIME type
+ */
+const uploadFileFromPath = async (key, filePath, contentType) => {
+  const { size } = await fs.promises.stat(filePath);
+  await s3Client.send(new PutObjectCommand({
+    Bucket: S3_BUCKET,
+    Key: key,
+    Body: fs.createReadStream(filePath),
+    ContentType: contentType,
+    ContentLength: size,
+  }));
+  return key;
+};
+
+/**
  * Obtener archivo de S3 (retorna el objeto con Body como stream)
  * @param {string} key - Ruta/key en S3
+ * @param {string} [range] - Cabecera Range del navegador (p. ej. "bytes=0-"), para
+ *   que los videos se puedan adelantar sin descargarlos completos
  */
-const getFile = async (key) => {
+const getFile = async (key, range) => {
   const response = await s3Client.send(new GetObjectCommand({
     Bucket: S3_BUCKET,
     Key: key,
+    ...(range ? { Range: range } : {}),
   }));
   return response;
 };
@@ -88,6 +111,7 @@ const pathToKey = (storedPath) => {
 
 module.exports = {
   uploadFile,
+  uploadFileFromPath,
   getFile,
   deleteFile,
   fileExists,

@@ -81,18 +81,26 @@ const checkAccountLock = (user) => {
 };
 
 /**
- * Actualizar ultimo login del usuario y resetear intentos fallidos
+ * Actualizar ultimo login del usuario y resetear intentos fallidos.
+ * También guarda el primer ingreso (first_login_at): para un cliente es la
+ * activación de su cuenta en la App (columna "Estado de App").
  * @param {number} userId - ID del usuario
+ * @returns {Promise<{ firstLogin: boolean }>} firstLogin = es su primer ingreso
  */
 const updateLastLogin = async (userId) => {
+  // El CTE lee el valor anterior a la actualización
   const query = `
+    WITH prev AS (SELECT first_login_at FROM users WHERE id = $1)
     UPDATE users
     SET last_login = NOW(),
         failed_login_attempts = 0,
-        locked_until = NULL
+        locked_until = NULL,
+        first_login_at = COALESCE(first_login_at, NOW())
     WHERE id = $1
+    RETURNING (SELECT first_login_at FROM prev) IS NULL AS first_login
   `;
-  await pool.query(query, [userId]);
+  const result = await pool.query(query, [userId]);
+  return { firstLogin: Boolean(result.rows[0]?.first_login) };
 };
 
 /**

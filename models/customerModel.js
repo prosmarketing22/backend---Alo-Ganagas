@@ -8,6 +8,8 @@ const {
   getPaymentCondition
 } = require('../utils/customerConstants');
 const { searchHaystackSql, customerSearchColumns, searchConditions } = require('../utils/textSearch');
+const { APP_ACCESS_JOINS, APP_ACCESS_COLUMNS, APP_STATUS_SQL, APP_STATUSES } = require('./appAccessSql');
+const passwordVault = require('./customerPasswordVault');
 
 const { ACTIONS, SOURCES } = customerHistoryModel;
 
@@ -30,7 +32,7 @@ const SORT_OPTIONS = {
 const buildListFilters = (filters) => {
   const {
     customer_type, loyalty_level, status, search, has_debt, follow_up,
-    payment_behavior, payment_condition, registered_by, date_from, date_to
+    payment_behavior, payment_condition, registered_by, date_from, date_to, app_status
   } = filters;
   const conditions = [`c.status != 'deleted'`];
   const params = [];
@@ -44,6 +46,8 @@ const buildListFilters = (filters) => {
   if (status) add('c.status = ?', status);
   if (payment_behavior) add('c.payment_behavior = ?', payment_behavior);
   if (has_debt === 'true') conditions.push('c.pending_debt > 0');
+  // Estado de acceso a la App (Sin enviar / Acceso enviado / Cuenta activada / Error de envío)
+  if (app_status && APP_STATUSES.includes(app_status)) add(`${APP_STATUS_SQL} = ?`, app_status);
   if (payment_condition === 'CREDITO') conditions.push('c.credit_limit > 0');
   if (payment_condition === 'CONTADO') conditions.push('c.credit_limit <= 0');
 
@@ -86,6 +90,7 @@ const LIST_FROM = `
     WHERE order_status NOT IN ('CANCELADO', 'DELETED') AND status = 1
     GROUP BY customer_id
   ) lp ON lp.customer_id = c.id
+  ${APP_ACCESS_JOINS}
 `;
 
 /**
@@ -142,7 +147,8 @@ const getAll = async ({ page = 1, limit = 10, sort = 'name', ...filters }) => {
       to_char(u.birth_date, 'YYYY-MM-DD') AS birth_date,
       ref_u.full_name as referrer_name,
       ref.referral_code as referrer_code,
-      lp.last_purchase_date
+      lp.last_purchase_date,
+      ${APP_ACCESS_COLUMNS}
     ${LIST_FROM}
     ${OVERDUE_DEBT_JOIN}
     ${where}
@@ -454,6 +460,13 @@ const create = async (userData, customerData, actor) => {
     ]);
 
     const newCustomerId = customerResult.rows[0].id;
+    // Copia cifrada de la contraseña: se envía en el acceso a la App por WhatsApp
+    await passwordVault.rememberQuietly(client, {
+      customerId: newCustomerId,
+      plain: userData.password,
+      actorId: userId,
+      source: passwordVault.SOURCES.CREACION
+    });
     // El trigger genera el referral_code automaticamente (BEFORE INSERT)
     // El RETURNING * incluye el codigo generado
 
@@ -530,6 +543,14 @@ const update = async (id, userData, customerData, actor, { source = SOURCES.CLIE
         `UPDATE users SET ${userFields.join(', ')}, date_time_modification = NOW() WHERE id = $${userValues.length}`,
         userValues
       );
+    }
+    if (userData.password) {
+      await passwordVault.rememberQuietly(client, {
+        customerId: id,
+        plain: userData.password,
+        actorId: userId,
+        source: passwordVault.SOURCES.EDICION
+      });
     }
 
     // Actualizar datos del cliente

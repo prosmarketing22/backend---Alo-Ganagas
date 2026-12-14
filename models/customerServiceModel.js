@@ -44,7 +44,8 @@ const DEFAULTS = {
 const CATALOG_CATEGORIES = {
   BALON_GAS: { title: 'Gas GLP', subtitle: '' },
   BIDON_AGUA: { title: 'Agua de botellón', subtitle: '' },
-  ACCESORIO: { title: 'Accesorios de cocina', subtitle: '' }
+  ACCESORIO: { title: 'Accesorios de cocina', subtitle: '' },
+  LIMPIEZA_HOGAR: { title: 'Limpieza del hogar', subtitle: '' }
 };
 const CATALOG_TYPES = Object.keys(CATALOG_CATEGORIES);
 const CATALOG_TITLE_MAX = 40;

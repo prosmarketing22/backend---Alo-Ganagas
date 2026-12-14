@@ -24,7 +24,7 @@ CHECK (status IN ('active', 'inactive'));
 -- Tipos de producto para marcas
 ALTER TABLE brands DROP CONSTRAINT IF EXISTS chk_brands_product_type;
 ALTER TABLE brands ADD CONSTRAINT chk_brands_product_type
-CHECK (product_type IN ('BALON_GAS', 'BIDON_AGUA', 'ACCESORIO'));
+CHECK (product_type IN ('BALON_GAS', 'BIDON_AGUA', 'ACCESORIO', 'LIMPIEZA_HOGAR'));
 
 -- ==================== CASH_REGISTER_OBSERVATIONS ====================
 -- Tipos de observación
@@ -141,7 +141,7 @@ CHECK (balloon_type IN ('NORMAL', 'PREMIUM') OR balloon_type IS NULL);
 -- Tipos de producto
 ALTER TABLE products DROP CONSTRAINT IF EXISTS chk_products_product_type;
 ALTER TABLE products ADD CONSTRAINT chk_products_product_type
-CHECK (product_type IN ('BALON_GAS', 'BIDON_AGUA', 'ACCESORIO'));
+CHECK (product_type IN ('BALON_GAS', 'BIDON_AGUA', 'ACCESORIO', 'LIMPIEZA_HOGAR'));
 
 -- ==================== USERS ====================
 -- Estado de usuario

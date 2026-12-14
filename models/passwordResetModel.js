@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const bcrypt = require('bcrypt');
 const pool = require('../config/db');
+const passwordVault = require('./customerPasswordVault');
 
 // ============================================================
 // PASSWORD RESET MODEL - Enlaces únicos de recuperación de contraseña
@@ -141,6 +142,13 @@ const resetPassword = async (token, newPassword) => {
              date_time_modification = NOW()
        WHERE id = $2
     `, [hashed, row.user_id]);
+    // Si es un cliente, guarda la copia cifrada que se envía en el acceso a la App
+    await passwordVault.rememberQuietly(client, {
+      userId: row.user_id,
+      plain: newPassword,
+      actorId: row.user_id,
+      source: passwordVault.SOURCES.RESTABLECIMIENTO
+    });
     await client.query('UPDATE password_reset_tokens SET used_at = NOW() WHERE id = $1', [row.id]);
     await client.query(`
       UPDATE password_reset_tokens SET revoked_at = NOW()

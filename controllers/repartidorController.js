@@ -1,5 +1,6 @@
 const repartidorModel = require('../models/repartidorModel');
 const deliveryHistoryModel = require('../models/deliveryHistoryModel');
+const inventoryModel = require('../models/inventoryModel');
 
 /**
  * Obtener resumen del día del repartidor
@@ -263,6 +264,61 @@ const getDeliveryHistoryOptions = async (req, res) => {
   }
 };
 
+/**
+ * Cuadre de Inventario del repartidor (SOLO LECTURA).
+ * GET /api/repartidor/inventory?warehouse_id=X  (sin warehouse_id = todos los almacenes activos)
+ * Misma fuente que el módulo de Gerencia (inventoryModel.getCylinderControl) más el
+ * stock en sistema por producto para comparar con el conteo físico. No hay rutas de
+ * escritura para el repartidor: el cuadre editable sigue siendo exclusivo de Gerencia/Base.
+ */
+const getInventoryControl = async (req, res) => {
+  try {
+    const rawWarehouse = req.query.warehouse_id;
+    let warehouseId = null;
+
+    if (rawWarehouse !== undefined && rawWarehouse !== '') {
+      warehouseId = Number(rawWarehouse);
+      if (!Number.isInteger(warehouseId) || warehouseId <= 0) {
+        return res.status(400).json({ success: false, message: 'El ID del almacén no es válido' });
+      }
+    }
+
+    // Almacenes autorizados = almacenes activos
+    const warehouses = await repartidorModel.getActiveWarehouses();
+    if (warehouseId && !warehouses.some(w => Number(w.id) === warehouseId)) {
+      return res.status(404).json({ success: false, message: 'El almacén no existe o no está activo' });
+    }
+
+    const [control, stock] = await Promise.all([
+      inventoryModel.getCylinderControl(warehouseId),
+      inventoryModel.getStockSnapshot(warehouseId)
+    ]);
+
+    res.json({
+      success: true,
+      data: {
+        generated_at: control.generated_at,
+        warehouse: control.warehouse,
+        warehouses: warehouses.map(w => ({ id: w.id, name: w.name, is_main: w.is_main })),
+        full: control.full,
+        empty_in_warehouse: control.empty_in_warehouse,
+        control: control.control,
+        suppliers: control.suppliers.map(s => ({
+          supplier_id: s.supplier_id,
+          supplier_name: s.supplier_name,
+          owes_us: s.owes_us,
+          we_owe: s.we_owe,
+          net: s.net
+        })),
+        stock
+      }
+    });
+  } catch (error) {
+    console.error('Error en getInventoryControl repartidor:', error);
+    res.status(500).json({ success: false, message: 'No se pudo cargar el cuadre de inventario' });
+  }
+};
+
 module.exports = {
   getSummary,
   getPendingLoans,
@@ -276,5 +332,6 @@ module.exports = {
   getAvailableSchedules,
   selfAssignSchedule,
   getDeliveryHistory,
-  getDeliveryHistoryOptions
+  getDeliveryHistoryOptions,
+  getInventoryControl
 };

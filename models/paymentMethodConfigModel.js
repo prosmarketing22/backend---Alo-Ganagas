@@ -9,6 +9,7 @@ const getAll = async () => {
       pmc.id,
       pmc.method_type,
       pmc.is_active,
+      pmc.app_enabled,
       pmc.display_order,
       pmc.status,
       pmc.date_time_registration,

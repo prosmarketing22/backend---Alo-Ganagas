@@ -40,6 +40,13 @@ router.get('/delivery-history', verificarRoles('REPARTIDOR'), repartidorControll
 router.get('/delivery-history/options', verificarRoles('REPARTIDOR'), repartidorController.getDeliveryHistoryOptions);
 
 // ========================================
+// CUADRE DE INVENTARIO (solo lectura)
+// ========================================
+
+// Llenos por marca/tipo, vacíos, préstamos y stock en sistema por producto (sin rutas de escritura)
+router.get('/inventory', verificarRoles('REPARTIDOR'), repartidorController.getInventoryControl);
+
+// ========================================
 // GESTIÓN DE PRÉSTAMOS (ENVASES)
 // ========================================
 

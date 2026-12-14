@@ -1,6 +1,8 @@
 const pool = require('../config/db');
 const customerModel = require('./customerModel');
 const customerHistoryModel = require('./customerHistoryModel');
+const customerKitchenBalloonModel = require('./customerKitchenBalloonModel');
+const { appPaymentColumn } = require('./sqlFragments/appPayment');
 
 /**
  * Obtener resumen de cuenta del cliente
@@ -212,7 +214,8 @@ const getMyOrders = async (customerId, filters = {}) => {
       o.delivery_reference,
       o.delivery_datetime,
       u_deliverer.full_name AS deliverer_name,
-      (SELECT COUNT(*) FROM order_details WHERE order_id = o.id AND status = 1) AS items_count
+      (SELECT COUNT(*) FROM order_details WHERE order_id = o.id AND status = 1) AS items_count,
+      ${appPaymentColumn('o')}
     FROM orders o
     LEFT JOIN users u_deliverer ON o.deliverer_id = u_deliverer.id
     ${whereClause}
@@ -243,7 +246,8 @@ const getOrderDetail = async (orderId, customerId) => {
     SELECT
       o.*,
       u_deliverer.full_name AS deliverer_name,
-      u_deliverer.phone AS deliverer_phone
+      u_deliverer.phone AS deliverer_phone,
+      ${appPaymentColumn('o')}
     FROM orders o
     LEFT JOIN users u_deliverer ON o.deliverer_id = u_deliverer.id
     WHERE o.id = $1 AND o.customer_id = $2 AND o.status != 0
@@ -299,6 +303,7 @@ const getOrderDetail = async (orderId, customerId) => {
     delivery_datetime: order.delivery_datetime,
     deliverer_name: order.deliverer_name,
     deliverer_phone: order.deliverer_phone,
+    app_payment: order.app_payment || null,
     items: detailsResult.rows
   };
 };
@@ -681,6 +686,15 @@ const getAvailableProducts = async (customerId) => {
 
   const result = await pool.query(query, [customerId]);
 
+  // Balones que usa el cliente por cocina (los configura Gerencia). Es solo una etiqueta:
+  // si la consulta fallara, la tienda se muestra igual, sin la etiqueta.
+  let kitchensByProduct = new Map();
+  try {
+    kitchensByProduct = await customerKitchenBalloonModel.getKitchensByProduct(customerId);
+  } catch (error) {
+    console.error('No se pudieron leer los balones por cocina del cliente:', error.message);
+  }
+
   return result.rows.map(product => ({
     id: product.id,
     code: product.code,
@@ -701,7 +715,10 @@ const getAvailableProducts = async (customerId) => {
     image_path: product.image_path || null,
     unit_name: product.unit_name || null,
     unit_abbreviation: product.unit_abbreviation || null,
-    unit_allows_decimals: product.unit_allows_decimals || false
+    unit_allows_decimals: product.unit_allows_decimals || false,
+    // «BALÓN QUE USAS»: cocinas del cliente que usan este balón (vacío = no lo usa)
+    is_usual_balloon: kitchensByProduct.has(product.id),
+    usual_kitchens: kitchensByProduct.get(product.id) || []
   }));
 };
 

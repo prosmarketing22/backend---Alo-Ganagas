@@ -1022,6 +1022,67 @@ const getCylinderControl = async (warehouseId = null) => {
 };
 
 /**
+ * Stock en sistema por producto, de solo lectura, para comparar con el conteo
+ * físico (App del Repartidor). warehouseId = null → suma de los almacenes activos.
+ * Solo columnas operativas: sin costos ni precios.
+ */
+const getStockSnapshot = async (warehouseId = null) => {
+  const toNum = (v) => Number(v) || 0;
+
+  const productsResult = await pool.query(`
+    SELECT
+      p.id AS product_id,
+      p.code AS product_code,
+      p.name AS product_name,
+      p.product_type,
+      CASE
+        WHEN p.product_type <> 'BALON_GAS' THEN NULL
+        WHEN p.balloon_type = 'PREMIUM' THEN 'PREMIUM'
+        ELSE 'NORMAL'
+      END AS balloon_type,
+      b.id AS brand_id,
+      b.name AS brand_name,
+      mu.abbreviation AS unit_abbreviation,
+      COALESCE(SUM(pws.available_stock), 0) AS stock
+    FROM products p
+    LEFT JOIN brands b ON b.id = p.brand_id
+    LEFT JOIN measurement_units mu ON mu.id = p.unit_id
+    LEFT JOIN product_warehouse_stock pws
+      ON pws.product_id = p.id
+      AND pws.warehouse_id IN (SELECT id FROM warehouses WHERE status = 'active')
+      AND ($1::int IS NULL OR pws.warehouse_id = $1::int)
+    WHERE p.status = 'active'
+    GROUP BY p.id, b.id, b.name, mu.abbreviation
+    ORDER BY
+      CASE p.product_type WHEN 'BALON_GAS' THEN 1 WHEN 'BIDON_AGUA' THEN 2 ELSE 3 END,
+      b.name NULLS LAST,
+      CASE WHEN p.balloon_type = 'PREMIUM' THEN 2 ELSE 1 END,
+      p.name
+  `, [warehouseId]);
+
+  const emptyResult = await pool.query(`
+    SELECT ecs.container_type, COALESCE(SUM(ecs.empty_stock), 0) AS empty_stock
+    FROM empty_container_stock ecs
+    JOIN warehouses w ON w.id = ecs.warehouse_id AND w.status = 'active'
+    WHERE ($1::int IS NULL OR ecs.warehouse_id = $1::int)
+    GROUP BY ecs.container_type
+  `, [warehouseId]);
+
+  const emptyByType = {};
+  emptyResult.rows.forEach(row => {
+    emptyByType[row.container_type] = toNum(row.empty_stock);
+  });
+
+  return {
+    products: productsResult.rows.map(row => ({ ...row, stock: toNum(row.stock) })),
+    empty_containers: {
+      BALON_GAS: emptyByType.BALON_GAS || 0,
+      BIDON_AGUA: emptyByType.BIDON_AGUA || 0
+    }
+  };
+};
+
+/**
  * Guardar cuadre de inventario (aplica ajustes para las diferencias)
  */
 const saveReconciliation = async (data, userId) => {
@@ -1305,6 +1366,7 @@ module.exports = {
   createGenericEmptyExit,
   getStockForReconciliation,
   getCylinderControl,
+  getStockSnapshot,
   saveReconciliation,
   getReconciliationHistory,
   updateProductCost,

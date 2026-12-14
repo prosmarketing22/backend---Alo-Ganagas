@@ -1,5 +1,6 @@
 const pool = require('../config/db');
 const { toStartOfDayUTC, toEndOfDayUTC } = require('../utils/dateUtils');
+const { PRODUCT_TYPES } = require('../utils/productTypes');
 const {
   REWARD_ORIGINS,
   REWARD_CONCEPTS,
@@ -36,7 +37,6 @@ const {
      sus productos en proporción a la venta de cada línea.
    ============================================================ */
 
-const PRODUCT_TYPES = ['BALON_GAS', 'BIDON_AGUA', 'ACCESORIO'];
 const ORDER_STATUSES = ['PENDIENTE', 'CONFIRMADO', 'ASIGNADO', 'EN_CAMINO', 'ENTREGADO', 'CANCELADO', 'DELETED'];
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 

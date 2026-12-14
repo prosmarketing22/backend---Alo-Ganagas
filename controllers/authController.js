@@ -9,6 +9,25 @@ const {
   findCustomerByReferralCode,
   MAX_FAILED_ATTEMPTS
 } = require('../models/authModel');
+const appAccessModel = require('../models/appAccessModel');
+const { SOURCES: PASSWORD_SOURCES } = require('../models/customerPasswordVault');
+const { notifyAccessChanged } = require('../services/appAccessNotifier');
+
+/**
+ * Ingreso de un cliente a la App: guarda (cifrada) su contraseña para poder
+ * enviársela en el acceso por WhatsApp y, si es su primer ingreso, avisa a
+ * Gerencia y Base que la cuenta quedó activada. Nunca hace fallar el login.
+ */
+const handleCustomerLogin = async (userId, { firstLogin }, password, source = PASSWORD_SOURCES.INGRESO) => {
+  try {
+    const { customerId } = await appAccessModel.onCustomerLogin(userId, password, source);
+    if (firstLogin && customerId) {
+      notifyAccessChanged({ customerId, reason: 'activated', userId });
+    }
+  } catch (error) {
+    console.error('No se pudo registrar el ingreso del cliente a la App:', error.message);
+  }
+};
 
 // Roles usados desde el APK móvil (Capacitor) — token de larga duración
 // para que la sesión persista entre reaperturas del app.
@@ -87,7 +106,10 @@ const login = async (req, res) => {
     }
 
     // Login exitoso - Actualizar ultimo login y resetear intentos
-    await updateLastLogin(user.id);
+    const loginInfo = await updateLastLogin(user.id);
+    if (user.role_code === 'CLIENTE') {
+      await handleCustomerLogin(user.id, loginInfo, password);
+    }
 
     // Generar token JWT (larga duración para roles del APK móvil)
     const token = jwt.sign(
@@ -275,8 +297,11 @@ const register = async (req, res) => {
       }
     );
 
-    // Login automático después del registro
+    // Login automático después del registro (el cliente creó su cuenta desde la App:
+    // queda activada desde ahora)
     const user = await findUserByEmail(customer.email);
+    const loginInfo = await updateLastLogin(user.id);
+    await handleCustomerLogin(user.id, loginInfo, password, PASSWORD_SOURCES.REGISTRO);
     const token = jwt.sign(
       {
         id: user.id,

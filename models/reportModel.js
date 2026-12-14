@@ -11,6 +11,7 @@ const {
   purchaseIntervalsSql
 } = require('./sqlFragments/completedPurchases');
 const { searchHaystackSql, customerSearchColumns, searchConditions } = require('../utils/textSearch');
+const { PRODUCT_TYPES } = require('../utils/productTypes');
 
 // ============================================================
 // REPORTES (Gerencia)
@@ -869,8 +870,6 @@ const getPurchaseFrequencyReport = async (filters) => {
 // ============================================================
 // PRODUCTOS QUE MÁS COMPRA CADA CLIENTE
 // ============================================================
-
-const PRODUCT_TYPES = ['BALON_GAS', 'BIDON_AGUA', 'ACCESORIO'];
 
 const getCustomerProductsReport = async (filters) => {
   const range = resolveRange(filters);
