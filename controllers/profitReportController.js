@@ -56,6 +56,12 @@ const getExpenses = handle('los otros costos y gastos', async (filters) => ({
   data: await profitReportModel.getExpenses(filters)
 }));
 
+/** GET /activities - Utilidad General por actividad (productos por tipo + servicios a domicilio) */
+const getActivities = handle('la utilidad general', async (filters) => ({
+  data: await profitReportModel.getActivities(filters),
+  filters
+}));
+
 /** GET /filters - Catálogos de los filtros */
 const getFilterOptions = handle('los filtros del reporte', async () => ({
   data: await profitReportModel.getFilterOptions()
@@ -75,5 +81,6 @@ module.exports = {
   getBonuses,
   getExpenses,
   getFilterOptions,
+  getActivities,
   getExport
 };

@@ -11,6 +11,9 @@ router.use(verificarRol('GERENTE'));
 // GET /api/profit-reports/filters - Catálogos de los filtros
 router.get('/filters', profitReportController.getFilterOptions);
 
+// GET /api/profit-reports/activities - Utilidad General por actividad (GLP, agua, accesorios, limpieza, servicios)
+router.get('/activities', profitReportController.getActivities);
+
 // GET /api/profit-reports/summary - Tarjetas del período (ventas, costo, bonos, gastos, utilidad, margen)
 router.get('/summary', profitReportController.getSummary);
 

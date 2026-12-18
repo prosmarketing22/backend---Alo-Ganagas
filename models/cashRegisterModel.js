@@ -109,7 +109,7 @@ const getActiveByUserId = async (userId) => {
 };
 
 /**
- * Cobros de servicios a domicilio (lavado de cocina) que entraron a la caja.
+ * Cobros de servicios a domicilio (mantenimiento y reparación, lavado de cocina) que entraron a la caja.
  * Ya están sumados en los balances; se listan para que el movimiento se vea.
  * Lectura aparte y tolerante: si falla, la caja se muestra igual que antes.
  */
@@ -118,7 +118,7 @@ const attachServiceIncomes = async (register) => {
   try {
     const { rows } = await pool.query(`
       SELECT p.id, p.amount, p.payment_method, p.operation_number, p.paid_at,
-             r.id AS request_id, r.code, r.cleaning_type_label, r.address, r.district,
+             r.id AS request_id, r.code, r.service_kind, r.cleaning_type_label, r.work_type_label, r.address, r.district,
              cu.full_name AS customer_name
       FROM home_service_payments p
       JOIN home_service_requests r ON r.id = p.request_id

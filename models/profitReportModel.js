@@ -1199,14 +1199,199 @@ const getFilterOptions = async () => {
   };
 };
 
+/* ------------------------------------------------------------
+   UTILIDAD GENERAL POR ACTIVIDAD
+   - Productos (GLP, agua, accesorios, limpieza): misma fórmula del reporte, agrupada por
+     tipo de producto (ventas netas − costo − bonos − gastos de caja prorrateados).
+   - Servicios a domicilio FINALIZADOS en el período (por fecha de finalización):
+       Ingresos = precio del servicio
+       Costos   = productos e insumos + mano de obra + otros costos directos
+   - Los productos usados en un servicio salen del almacén con un movimiento de inventario
+     (nunca con un pedido), así que no son venta ni costo de productos: su costo se cuenta
+     UNA sola vez, como costo del servicio.
+   - Bonos y gastos que no se pueden asignar a una venta van en una fila aparte, para que
+     el total coincida con el resumen del reporte más los servicios.
+   ------------------------------------------------------------ */
+
+const PRODUCT_ACTIVITY_LABELS = {
+  BALON_GAS: 'Venta de GLP (balones de gas)',
+  BIDON_AGUA: 'Venta de agua',
+  ACCESORIO: 'Venta de accesorios',
+  LIMPIEZA_HOGAR: 'Venta de productos de limpieza'
+};
+const SERVICE_ACTIVITY_LABELS = {
+  MANTENIMIENTO_REPARACION: 'Servicio de mantenimiento y reparación',
+  LAVADO_COCINA: 'Servicio de lavado de cocina'
+};
+
+/** Los servicios no tienen producto, marca ni estado de pedido: con esos filtros no se incluyen */
+const includesServices = (f) => !f.order_id && !hasLineFilters(f) && isRecognizedScope(f);
+
+const activityRow = ({ key, label, group, count, units = null, income, productCost, laborCost = 0, otherCosts, detail }) => {
+  const totalCost = num(productCost) + num(laborCost) + num(otherCosts);
+  const profit = num(income) - totalCost;
+  return {
+    key,
+    label,
+    group,
+    count: parseInt(count, 10) || 0,
+    units: units === null ? null : round2(units),
+    income: round2(income),
+    product_cost: round2(productCost),
+    labor_cost: round2(laborCost),
+    other_costs: round2(otherCosts),
+    total_cost: round2(totalCost),
+    profit: round2(profit),
+    margin: num(income) > 0 ? round2((profit / num(income)) * 100) : null,
+    detail
+  };
+};
+
+const getActivities = async (filters) => {
+  const f = filters;
+  const p = createParams();
+  const productQuery = `
+    ${buildBaseCtes(f, p)}
+    SELECT
+      p.product_type,
+      COUNT(DISTINCT lf.order_id) FILTER (WHERE lf.recognized) AS order_count,
+      COALESCE(SUM(lf.units), 0) AS units,
+      COALESCE(SUM(lf.sales), 0) AS sales,
+      COALESCE(SUM(lf.cost), 0) AS cost,
+      COALESCE(SUM(lf.discount), 0) AS discount,
+      COALESCE(SUM(lf.bonus), 0) AS bonus,
+      COALESCE(SUM(lf.variable_cost), 0) AS variable_cost,
+      COALESCE(SUM(lf.operating_cost), 0) AS operating_cost
+    FROM line_facts lf
+    JOIN products p ON p.id = lf.product_id
+    GROUP BY p.product_type
+  `;
+
+  const withServices = includesServices(f);
+  const sp = createParams();
+  let serviceWhere = `r.status = 'FINALIZADO'${dateRangeSql('r.finished_at', f, sp)}`;
+  if (f.customer_id) serviceWhere += ` AND r.customer_id = ${sp.add(f.customer_id)}`;
+  if (f.staff_id) serviceWhere += ` AND r.worker_id = ${sp.add(f.staff_id)}`;
+  const serviceQuery = `
+    SELECT
+      r.service_kind,
+      COUNT(*)::int AS count,
+      COALESCE(SUM(COALESCE(r.agreed_price, r.estimated_price, 0)), 0) AS income,
+      COALESCE(SUM(r.materials_cost), 0) AS items_cost,
+      COALESCE(SUM(r.labor_cost), 0) AS labor_cost,
+      COALESCE(SUM(r.other_costs), 0) AS other_costs,
+      COALESCE(SUM(r.amount_paid), 0) AS collected
+    FROM home_service_requests r
+    WHERE ${serviceWhere}
+    GROUP BY r.service_kind
+  `;
+
+  const [productResult, summary, serviceResult] = await Promise.all([
+    pool.query(productQuery, p.values),
+    getSummary(f),
+    withServices ? pool.query(serviceQuery, sp.values) : Promise.resolve({ rows: [] })
+  ]);
+
+  const productTypes = f.product_type ? [f.product_type] : PRODUCT_TYPES;
+  const byType = new Map(productResult.rows.map((r) => [r.product_type, r]));
+  const rows = productTypes.map((type) => {
+    const r = byType.get(type) || {};
+    const m = computeMetrics(r);
+    return activityRow({
+      key: type,
+      label: PRODUCT_ACTIVITY_LABELS[type] || type,
+      group: 'PRODUCTOS',
+      count: r.order_count,
+      units: r.units || 0,
+      income: m.net_sales,
+      productCost: m.cost,
+      otherCosts: m.bonus + m.other_costs,
+      detail: {
+        sales: m.sales,
+        discount: m.discount,
+        bonus: m.bonus,
+        variable_cost: m.variable_cost,
+        operating_cost: m.operating_cost
+      }
+    });
+  });
+
+  if (withServices) {
+    const byKind = new Map(serviceResult.rows.map((r) => [r.service_kind, r]));
+    for (const kind of Object.keys(SERVICE_ACTIVITY_LABELS)) {
+      const r = byKind.get(kind) || {};
+      rows.push(activityRow({
+        key: kind,
+        label: SERVICE_ACTIVITY_LABELS[kind],
+        group: 'SERVICIOS',
+        count: r.count,
+        income: r.income,
+        productCost: r.items_cost,
+        laborCost: r.labor_cost,
+        otherCosts: r.other_costs,
+        detail: {
+          collected: round2(r.collected),
+          pending: round2(Math.max(0, num(r.income) - num(r.collected)))
+        }
+      }));
+    }
+  }
+
+  // Bonos sin venta asociada y gastos de cajas sin pedidos entregados
+  const b = summary.breakdown;
+  const unassignedBonus = num(b.unattributed_bonus);
+  const unassignedExpenses = num(b.unallocated_variable_cost) + num(b.unallocated_operating_cost);
+  if (unassignedBonus > 0.004 || unassignedExpenses > 0.004) {
+    rows.push(activityRow({
+      key: 'NO_ASIGNADOS',
+      label: 'Bonos y gastos no asignados a una venta',
+      group: 'AJUSTES',
+      count: 0,
+      income: 0,
+      productCost: 0,
+      otherCosts: unassignedBonus + unassignedExpenses,
+      detail: { bonus: round2(unassignedBonus), expenses: round2(unassignedExpenses) }
+    }));
+  }
+
+  const sum = (key) => rows.reduce((acc, r) => acc + num(r[key]), 0);
+  const totalIncome = sum('income');
+  const total = {
+    income: round2(totalIncome),
+    product_cost: round2(sum('product_cost')),
+    labor_cost: round2(sum('labor_cost')),
+    other_costs: round2(sum('other_costs')),
+    total_cost: round2(sum('total_cost')),
+    profit: round2(sum('profit')),
+    margin: totalIncome > 0 ? round2((sum('profit') / totalIncome) * 100) : null,
+    order_count: summary.order_count,
+    service_count: rows.filter((r) => r.group === 'SERVICIOS').reduce((acc, r) => acc + r.count, 0)
+  };
+  for (const row of rows) {
+    row.income_share = totalIncome > 0 ? round2((row.income / totalIncome) * 100) : null;
+  }
+
+  return {
+    rows,
+    total,
+    container_sales: summary.container_sales,
+    scope: {
+      includes_services: withServices,
+      includes_unattributed_bonuses: summary.scope.includes_unattributed_bonuses,
+      includes_unallocated_expenses: summary.scope.includes_unallocated_expenses
+    }
+  };
+};
+
 /** Todo el reporte sin paginar (para Exportar a Excel) */
 const getExport = async (filters) => {
-  const [summary, byProduct, orders, bonuses, expenses] = await Promise.all([
+  const [summary, byProduct, orders, bonuses, expenses, activities] = await Promise.all([
     getSummary(filters),
     getByProduct(filters),
     getOrders(filters, { all: true }),
     getBonuses(filters, { all: true }),
-    getExpenses(filters)
+    getExpenses(filters),
+    getActivities(filters)
   ]);
 
   return {
@@ -1214,7 +1399,8 @@ const getExport = async (filters) => {
     by_product: byProduct,
     orders: orders.data,
     bonuses,
-    expenses
+    expenses,
+    activities
   };
 };
 
@@ -1228,5 +1414,6 @@ module.exports = {
   getBonuses,
   getExpenses,
   getFilterOptions,
+  getActivities,
   getExport
 };

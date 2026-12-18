@@ -6,13 +6,13 @@ const verificarToken = require('../middleware/authMiddleware');
 const { verificarRoles } = require('../middleware/rolMiddleware');
 
 // ============================================================
-// SERVICIOS A DOMICILIO (Lavado de Cocina)  →  /api/home-services
+// SERVICIOS A DOMICILIO (Mantenimiento y Reparación · Lavado de Cocina)  →  /api/home-services
 //   /client/*   App del cliente (solicitar y consultar)
-//   /worker/*   App del trabajador (rol REPARTIDOR)
-//   resto       Gerencia y Base (tarifas: solo GERENTE)
+//   /worker/*   App del repartidor (servicios disponibles, mis servicios, atención)
+//   resto       Gerencia y Base (tarifas, costos y habilitación: solo GERENTE)
 // ============================================================
 
-// Fotos (cliente al solicitar, trabajador antes/después): en memoria y luego a S3.
+// Fotos (cliente al solicitar, repartidor antes/después): en memoria y luego a S3.
 // Se comprimen en el celular antes de subir; el límite es solo una red de seguridad.
 const uploadPhoto = multer({
   storage: multer.memoryStorage(),
@@ -35,18 +35,29 @@ router.post('/client/requests', verificarRoles('CLIENTE'), uploadPhoto, controll
 router.post('/client/requests/:id/accept', verificarRoles('CLIENTE'), controller.clientAccept);
 router.post('/client/requests/:id/cancel', verificarRoles('CLIENTE'), controller.clientCancel);
 
-// ---------- Trabajador ----------
+// ---------- Repartidor ----------
+router.get('/worker/counters', verificarRoles('REPARTIDOR'), controller.workerCounters);
+router.get('/worker/items-catalog', verificarRoles('REPARTIDOR'), controller.itemsCatalog);
 router.get('/worker/requests', verificarRoles('REPARTIDOR'), controller.workerList);
 router.get('/worker/requests/:id', verificarRoles('REPARTIDOR'), controller.workerDetail);
+router.post('/worker/requests/:id/accept', verificarRoles('REPARTIDOR'), controller.workerAccept);
+router.post('/worker/requests/:id/return', verificarRoles('REPARTIDOR'), controller.workerReturn);
+router.post('/worker/requests/:id/confirm-attention', verificarRoles('REPARTIDOR'), controller.workerConfirmAttention);
 router.post('/worker/requests/:id/on-the-way', verificarRoles('REPARTIDOR'), controller.workerOnTheWay);
+router.post('/worker/requests/:id/arrived', verificarRoles('REPARTIDOR'), controller.workerArrived);
 router.post('/worker/requests/:id/start', verificarRoles('REPARTIDOR'), controller.workerStart);
 router.post('/worker/requests/:id/photos', verificarRoles('REPARTIDOR'), uploadPhoto, controller.workerAddPhoto);
 router.delete('/worker/requests/:id/photos', verificarRoles('REPARTIDOR'), controller.workerRemovePhoto);
+router.post('/worker/requests/:id/items', verificarRoles('REPARTIDOR'), controller.workerAddItem);
+router.post('/worker/requests/:id/items/:itemId/void', verificarRoles('REPARTIDOR'), controller.workerVoidItem);
 router.post('/worker/requests/:id/finish', verificarRoles('REPARTIDOR'), controller.workerFinish);
 
-// ---------- Configuración (tarifas) ----------
+// ---------- Configuración (tarifas, costos, habilitación) ----------
 router.get('/settings', verificarRoles('GERENTE', 'BASE'), controller.getSettings);
 router.put('/settings', verificarRoles('GERENTE'), controller.updateSettings);
+router.get('/technicians', verificarRoles('GERENTE', 'BASE'), controller.technicians);
+router.put('/technicians/:userId', verificarRoles('GERENTE'), controller.updateTechnician);
+router.get('/items-catalog', verificarRoles('GERENTE', 'BASE'), controller.itemsCatalog);
 
 // ---------- Gerencia / Base ----------
 router.get('/workers', verificarRoles('GERENTE', 'BASE'), controller.workers);
@@ -55,14 +66,19 @@ router.get('/customers/:customerId', verificarRoles('GERENTE', 'BASE'), controll
 router.post('/payments/:paymentId/void', verificarRoles('GERENTE'), controller.voidPayment);
 
 router.get('/', verificarRoles('GERENTE', 'BASE'), controller.list);
+router.post('/', verificarRoles('GERENTE', 'BASE'), controller.create);
 router.get('/:id', verificarRoles('GERENTE', 'BASE'), controller.detail);
 router.post('/:id/evaluate', verificarRoles('GERENTE', 'BASE'), controller.evaluate);
 router.put('/:id/price', verificarRoles('GERENTE', 'BASE'), controller.setPrice);
 router.post('/:id/confirm', verificarRoles('GERENTE', 'BASE'), controller.confirm);
 router.put('/:id/schedule', verificarRoles('GERENTE', 'BASE'), controller.schedule);
+router.put('/:id/details', verificarRoles('GERENTE', 'BASE'), controller.details);
 router.post('/:id/cancel', verificarRoles('GERENTE', 'BASE'), controller.cancel);
 router.put('/:id/notes', verificarRoles('GERENTE', 'BASE'), controller.notes);
 router.put('/:id/costs', verificarRoles('GERENTE'), controller.costs);
+router.post('/:id/items', verificarRoles('GERENTE', 'BASE'), controller.staffAddItem);
+router.post('/:id/items/:itemId/decision', verificarRoles('GERENTE', 'BASE'), controller.decideItem);
+router.post('/:id/items/:itemId/void', verificarRoles('GERENTE', 'BASE'), controller.staffVoidItem);
 router.post('/:id/payments', verificarRoles('GERENTE', 'BASE'), controller.registerPayment);
 
 module.exports = router;

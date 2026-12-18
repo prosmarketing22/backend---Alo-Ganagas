@@ -1,122 +1,86 @@
 const crypto = require('crypto');
-const pool = require('../config/db');
 const s3Service = require('../services/s3Service');
 const cashRegisterModel = require('./cashRegisterModel');
 const { normalizeSql, searchConditions, digitsSql } = require('../utils/textSearch');
+const {
+  pool,
+  HomeServiceError,
+  SERVICE_KINDS,
+  KIND_CODES,
+  kindLabel,
+  kindNoun,
+  STATUS_LABELS,
+  FINAL_STATUSES,
+  WORKER_BUSY_STATUSES,
+  LABOR_MODES,
+  cleanText,
+  cleanMultiline,
+  round2,
+  parseMoney,
+  toInt,
+  limaToday,
+  limaNowMinutes,
+  addDays,
+  isValidDate,
+  isValidTime,
+  timeToMinutes,
+  formatMinutes,
+  formatDateEs,
+  formatMoney,
+  slugCode,
+  toDateString,
+  addEvent,
+  lockRequest,
+  withTransaction,
+  getSettings
+} = require('./homeServiceShared');
+const availability = require('./homeServiceAvailability');
+const costs = require('./homeServiceCostModel');
 
 // ============================================================
-// SERVICIOS A DOMICILIO - LAVADO DE COCINA
+// SERVICIOS A DOMICILIO
+//   · Mantenimiento y Reparación de cocina (MR-00001)
+//   · Lavado de Cocina (LC-00001)
 //
 // Flujo de estados:
-//   PENDIENTE ──► EN_EVALUACION ──► CONFIRMADO ──► ASIGNADO ──► EN_CAMINO ──► EN_PROCESO ──► FINALIZADO
-//        └──────────────┴──────────────┴──────────────┴─────────────┴─────────────┴──► CANCELADO (con motivo)
+//   PENDIENTE ──► EN_EVALUACION ──► CONFIRMADO ──► ASIGNADO ──► EN_CAMINO ──► EN_DOMICILIO ──► EN_PROCESO ──► FINALIZADO
+//        └──────────────┴──────────────┴──────────────┴─────────────┴──────────────┴──────────────┴──► CANCELADO (con motivo)
 //
-// - El cliente solicita desde la App (con o sin precio: si no hay tarifa queda "por cotizar").
-// - Base / Gerencia evalúan, cotizan, confirman, programan y asignan al trabajador.
-// - El trabajador (rol REPARTIDOR, en su App) marca En camino → Servicio iniciado, sube las
-//   fotos del antes y después y finaliza con materiales, observaciones y el pago recibido
-//   (el pago entra a su caja abierta, como cualquier cobro).
-// - Las tarifas generales solo las modifica el GERENTE.
+// - El cliente solicita el lavado desde la App (con o sin precio: si no hay tarifa queda "por cotizar").
+// - Gerencia / Base generan servicios desde el sistema (origin OFICINA): ya coordinados con el
+//   cliente, nacen CONFIRMADO y se PUBLICAN (un repartidor habilitado los acepta desde su App)
+//   o se ASIGNAN directamente a un repartidor.
+// - Aceptar un servicio publicado es atómico: la fila se bloquea (FOR UPDATE) y la actualización
+//   exige worker_id IS NULL, así que de dos repartidores que aceptan a la vez solo uno lo obtiene.
+//   Un bloqueo por repartidor (advisory lock) evita que él mismo acepte dos servicios que se cruzan.
+// - El repartidor confirma la atención, marca En camino → Llegué al domicilio → Servicio iniciado,
+//   registra productos e insumos (con aprobación cuando corresponde), fotos del antes y después,
+//   el trabajo realizado, ayudante y horas, y finaliza con el cobro (entra a su caja abierta).
+// - Si no puede atenderlo, lo devuelve indicando el motivo y Gerencia/Base lo reasignan.
+// - Las tarifas generales y los costos los define solo el GERENTE.
 // ============================================================
 
-class HomeServiceError extends Error {
-  constructor(message, status = 400, code = undefined) {
-    super(message);
-    this.name = 'HomeServiceError';
-    this.status = status;
-    this.code = code;
-  }
-}
-
-const STATUS_LABELS = {
-  PENDIENTE: 'Pendiente',
-  EN_EVALUACION: 'En evaluación',
-  CONFIRMADO: 'Confirmado',
-  ASIGNADO: 'Asignado',
-  EN_CAMINO: 'En camino',
-  EN_PROCESO: 'En proceso',
-  FINALIZADO: 'Finalizado',
-  CANCELADO: 'Cancelado'
-};
-
-const FINAL_STATUSES = ['FINALIZADO', 'CANCELADO'];
-const WORKER_ACTIVE_STATUSES = ['ASIGNADO', 'EN_CAMINO', 'EN_PROCESO'];
 // Hasta dónde puede cancelar el cliente desde su App (antes de tener trabajador asignado)
 const CUSTOMER_CANCELLABLE = ['PENDIENTE', 'EN_EVALUACION', 'CONFIRMADO'];
 // Hasta dónde puede cambiar el precio cada rol
 const PRICE_EDITABLE_BY_BASE = ['PENDIENTE', 'EN_EVALUACION', 'CONFIRMADO', 'ASIGNADO'];
-const PRICE_EDITABLE_BY_GERENTE = ['PENDIENTE', 'EN_EVALUACION', 'CONFIRMADO', 'ASIGNADO', 'EN_CAMINO', 'EN_PROCESO', 'FINALIZADO'];
+const PRICE_EDITABLE_BY_GERENTE = ['PENDIENTE', 'EN_EVALUACION', 'CONFIRMADO', 'ASIGNADO', 'EN_CAMINO', 'EN_DOMICILIO', 'EN_PROCESO', 'FINALIZADO'];
+// El repartidor puede devolver el servicio mientras no lo haya iniciado
+const WORKER_RETURNABLE = ['ASIGNADO', 'EN_CAMINO', 'EN_DOMICILIO'];
+const WORKER_PHOTO_STATUSES = ['EN_DOMICILIO', 'EN_PROCESO'];
 
 // Métodos con los que se puede cobrar un servicio (dinero real; sin crédito, mixto ni FISE)
 const PAYMENT_METHODS = ['EFECTIVO', 'YAPE', 'PLIN', 'TRANSFERENCIA'];
 const PHOTO_SLOTS = { ANTES: 'before_photos', DESPUES: 'after_photos' };
 const MAX_PHOTOS_PER_SLOT = 6;
 const MAX_OPEN_REQUESTS_PER_CUSTOMER = 5;
-const MAX_MONEY = 99999.99;
+const REPORT_GROUPS = ['day', 'week', 'month', 'year'];
+// Espacio de nombres del bloqueo por repartidor al aceptar servicios
+const ACCEPT_LOCK_NAMESPACE = 731016;
 
 // ------------------------------------------------------------
 // Utilidades
 // ------------------------------------------------------------
-
-const cleanText = (value, max) => {
-  if (value === undefined || value === null) return '';
-  return String(value).replace(/\s+/g, ' ').trim().slice(0, max);
-};
-
-const cleanMultiline = (value, max) => {
-  if (value === undefined || value === null) return '';
-  return String(value).replace(/\r\n/g, '\n').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim().slice(0, max);
-};
-
-const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
-
-/** Monto válido (>= 0, máx. 2 decimales) o null si viene vacío. Lanza error si es inválido. */
-const parseMoney = (value, label, { allowNull = true, min = 0 } = {}) => {
-  if (value === undefined || value === null || value === '') {
-    if (allowNull) return null;
-    throw new HomeServiceError(`Ingresa ${label}`);
-  }
-  const n = Number(value);
-  if (!Number.isFinite(n) || n < min || n > MAX_MONEY) {
-    throw new HomeServiceError(`${label.charAt(0).toUpperCase()}${label.slice(1)} no es válido`);
-  }
-  return round2(n);
-};
-
-const toInt = (value) => {
-  const n = Number(value);
-  return Number.isInteger(n) && n > 0 ? n : null;
-};
-
-/** Fecha de hoy en Lima (YYYY-MM-DD) */
-const limaToday = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Lima' });
-
-const addDays = (dateStr, days) => {
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const date = new Date(Date.UTC(y, m - 1, d + days));
-  return date.toISOString().slice(0, 10);
-};
-
-const isValidDate = (value) => {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const [y, m, d] = value.split('-').map(Number);
-  const date = new Date(Date.UTC(y, m - 1, d));
-  return date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
-};
-
-const formatDateEs = (dateStr) => (dateStr ? dateStr.split('-').reverse().join('/') : '');
-
-const formatMoney = (n) => `S/ ${Number(n || 0).toFixed(2)}`;
-
-/** Código interno a partir del nombre ("Cocina a leña" → "COCINA_A_LENA") */
-const slugCode = (label) =>
-  String(label || '')
-    .normalize('NFD')
-    .replace(/[̀-ͯ]/g, '')
-    .toUpperCase()
-    .replace(/[^A-Z0-9]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 36) || 'TIPO';
 
 const getCustomerByUser = async (userId, conn = pool) => {
   const { rows } = await conn.query(`
@@ -136,36 +100,9 @@ const requireCustomer = async (userId, conn = pool) => {
   return customer;
 };
 
-const addEvent = (conn, requestId, { type, from = null, to = null, message = null, userId = null, role = null }) =>
-  conn.query(`
-    INSERT INTO home_service_events (request_id, event_type, from_status, to_status, message, user_id, user_role)
-    VALUES ($1, $2, $3, $4, $5, $6, $7)
-  `, [requestId, type, from, to, message ? String(message).slice(0, 500) : null, userId, role]);
-
 // ------------------------------------------------------------
-// Configuración (tarifas y catálogos)
+// Configuración (tarifas, catálogos, mano de obra, aprobaciones)
 // ------------------------------------------------------------
-
-const normalizeSettings = (row) => {
-  if (!row) return null;
-  return {
-    is_enabled: row.is_enabled,
-    kitchen_types: Array.isArray(row.kitchen_types) ? row.kitchen_types : [],
-    cleaning_types: Array.isArray(row.cleaning_types) ? row.cleaning_types : [],
-    rates: row.rates && typeof row.rates === 'object' ? row.rates : {},
-    time_slots: Array.isArray(row.time_slots) ? row.time_slots : [],
-    min_days_ahead: Number(row.min_days_ahead),
-    max_days_ahead: Number(row.max_days_ahead),
-    price_note: row.price_note || '',
-    date_time_modification: row.date_time_modification
-  };
-};
-
-const getSettings = async (conn = pool) => {
-  const { rows } = await conn.query('SELECT * FROM home_service_settings WHERE id = 1');
-  if (!rows[0]) throw new HomeServiceError('La configuración del servicio no está disponible', 503);
-  return normalizeSettings(rows[0]);
-};
 
 /** Tarifa configurada para la combinación (número) o null = por cotizar */
 const lookupRate = (settings, kitchenCode, cleaningCode) => {
@@ -177,9 +114,19 @@ const lookupRate = (settings, kitchenCode, cleaningCode) => {
 
 const slotLabel = (slot) => (slot ? [slot.label, slot.range].filter(Boolean).join(' (') + (slot.range ? ')' : '') : '');
 
-/** Valida una lista de catálogo (tipos de cocina / limpieza / horarios) conservando los códigos existentes */
-const normalizeCatalogList = (input, previous, { name, max, withDescription = false, withRange = false, withDetail = false }) => {
-  if (!Array.isArray(input) || input.length === 0) throw new HomeServiceError(`Agrega al menos un ${name}`);
+/** Horario configurado que contiene la hora (para mostrar Mañana/Tarde) */
+const slotForTime = (settings, time) => {
+  const minutes = timeToMinutes(time);
+  if (minutes === null) return null;
+  return settings.time_slots.find((s) => s.active !== false && s.start && s.end
+    && minutes >= timeToMinutes(s.start) && minutes < timeToMinutes(s.end)) || null;
+};
+
+/** Valida una lista de catálogo conservando los códigos existentes */
+const normalizeCatalogList = (input, previous, {
+  name, max, withDescription = false, withRange = false, withDetail = false, withPrice = false, withTimes = false, allowEmpty = false
+}) => {
+  if (!Array.isArray(input) || (input.length === 0 && !allowEmpty)) throw new HomeServiceError(`Agrega al menos un ${name}`);
   if (input.length > max) throw new HomeServiceError(`Máximo ${max} opciones en ${name}`);
   const previousCodes = new Set((previous || []).map((item) => item.code));
   const used = new Set();
@@ -196,6 +143,18 @@ const normalizeCatalogList = (input, previous, { name, max, withDescription = fa
     if (withDescription) out.description = cleanText(item?.description, 120);
     if (withRange) out.range = cleanText(item?.range, 60);
     if (withDetail) out.needs_detail = item?.needs_detail === true;
+    if (withPrice) out.price = parseMoney(item?.price, `el precio de "${label}"`);
+    if (withTimes) {
+      const start = cleanText(item?.start, 5);
+      const end = cleanText(item?.end, 5);
+      if (start || end) {
+        if (!isValidTime(start) || !isValidTime(end) || timeToMinutes(end) <= timeToMinutes(start)) {
+          throw new HomeServiceError(`Revisa la hora de inicio y fin del horario "${label}"`);
+        }
+        out.start = start;
+        out.end = end;
+      }
+    }
     return out;
   });
 };
@@ -204,7 +163,9 @@ const updateSettings = async (payload, userId) => {
   const current = await getSettings();
   const kitchenTypes = normalizeCatalogList(payload.kitchen_types ?? current.kitchen_types, current.kitchen_types, { name: 'tipo de cocina', max: 20, withDetail: true });
   const cleaningTypes = normalizeCatalogList(payload.cleaning_types ?? current.cleaning_types, current.cleaning_types, { name: 'tipo de limpieza', max: 12, withDescription: true });
-  const timeSlots = normalizeCatalogList(payload.time_slots ?? current.time_slots, current.time_slots, { name: 'horario', max: 6, withRange: true });
+  const timeSlots = normalizeCatalogList(payload.time_slots ?? current.time_slots, current.time_slots, { name: 'horario', max: 6, withRange: true, withTimes: true });
+  const maintenanceTypes = normalizeCatalogList(payload.maintenance_types ?? current.maintenance_types, current.maintenance_types, { name: 'tipo de trabajo de mantenimiento', max: 20, withDescription: true, withPrice: true });
+  const zones = normalizeCatalogList(payload.zones ?? current.zones, current.zones, { name: 'zona', max: 40, allowEmpty: true });
 
   const isEnabled = payload.is_enabled === undefined ? current.is_enabled : payload.is_enabled === true;
   if (isEnabled) {
@@ -212,9 +173,10 @@ const updateSettings = async (payload, userId) => {
     if (!cleaningTypes.some((c) => c.active)) throw new HomeServiceError('Deja activo al menos un tipo de limpieza');
     if (!timeSlots.some((s) => s.active)) throw new HomeServiceError('Deja activo al menos un horario');
   }
+  if (!maintenanceTypes.some((t) => t.active)) throw new HomeServiceError('Deja activo al menos un tipo de trabajo de mantenimiento');
 
-  // Tarifas: solo combinaciones existentes; vacío = por cotizar. Se leen con el código que envió
-  // el formulario (una opción nueva llega con un código temporal y aquí recibe el definitivo).
+  // Tarifas de lavado: solo combinaciones existentes; vacío = por cotizar. Se leen con el código que
+  // envió el formulario (una opción nueva llega con un código temporal y aquí recibe el definitivo).
   const ratesIn = payload.rates && typeof payload.rates === 'object' ? payload.rates : current.rates;
   const kitchenInput = payload.kitchen_types ?? current.kitchen_types;
   const cleaningInput = payload.cleaning_types ?? current.cleaning_types;
@@ -237,16 +199,66 @@ const updateSettings = async (payload, userId) => {
 
   const priceNote = payload.price_note === undefined ? current.price_note : cleanText(payload.price_note, 300);
 
-  const { rows } = await pool.query(`
+  // Duración estimada, mano de obra y aprobaciones por tipo de servicio
+  const durations = {};
+  const laborRates = {};
+  const approvalRules = {};
+  for (const kind of KIND_CODES) {
+    const minutes = payload.durations?.[kind] === undefined ? current.durations[kind] : Number(payload.durations[kind]);
+    if (!Number.isInteger(minutes) || minutes < 15 || minutes > 720) throw new HomeServiceError(`La duración de ${kindNoun(kind)} debe estar entre 15 y 720 minutos`);
+    durations[kind] = minutes;
+
+    const rateIn = payload.labor_rates?.[kind] ?? current.labor_rates[kind];
+    const mode = LABOR_MODES.includes(rateIn?.mode) ? rateIn.mode : 'FIJO';
+    laborRates[kind] = {
+      mode,
+      technician_rate: parseMoney(rateIn?.technician_rate, `la tarifa del técnico (${kindNoun(kind)})`),
+      helper_rate: parseMoney(rateIn?.helper_rate, `la tarifa del ayudante (${kindNoun(kind)})`)
+    };
+
+    const ruleIn = payload.approval_rules?.[kind] ?? current.approval_rules[kind];
+    approvalRules[kind] = { inventory: ruleIn?.inventory === true };
+  }
+
+  const buffer = payload.travel_buffer_minutes === undefined ? current.travel_buffer_minutes : Number(payload.travel_buffer_minutes);
+  if (!Number.isInteger(buffer) || buffer < 0 || buffer > 180) throw new HomeServiceError('El tiempo de traslado debe estar entre 0 y 180 minutos');
+
+  let warehouseId = current.items_warehouse_id;
+  if (payload.items_warehouse_id !== undefined) {
+    warehouseId = toInt(payload.items_warehouse_id);
+    if (warehouseId) {
+      const { rows } = await pool.query("SELECT id FROM warehouses WHERE id = $1 AND status = 'active'", [warehouseId]);
+      if (!rows[0]) throw new HomeServiceError('El almacén elegido no está activo');
+    }
+  }
+
+  await pool.query(`
     UPDATE home_service_settings
     SET is_enabled = $1, kitchen_types = $2::jsonb, cleaning_types = $3::jsonb, rates = $4::jsonb,
         time_slots = $5::jsonb, min_days_ahead = $6, max_days_ahead = $7, price_note = $8,
-        user_id_modification = $9, date_time_modification = NOW()
+        maintenance_types = $9::jsonb, zones = $10::jsonb, durations = $11::jsonb, labor_rates = $12::jsonb,
+        approval_rules = $13::jsonb, travel_buffer_minutes = $14, items_warehouse_id = $15,
+        user_id_modification = $16, date_time_modification = NOW()
     WHERE id = 1
-    RETURNING *
   `, [isEnabled, JSON.stringify(kitchenTypes), JSON.stringify(cleaningTypes), JSON.stringify(rates),
-    JSON.stringify(timeSlots), minDays, maxDays, priceNote || null, userId]);
-  return normalizeSettings(rows[0]);
+    JSON.stringify(timeSlots), minDays, maxDays, priceNote || null,
+    JSON.stringify(maintenanceTypes), JSON.stringify(zones), JSON.stringify(durations), JSON.stringify(laborRates),
+    JSON.stringify(approvalRules), buffer, warehouseId, userId]);
+  return getSettings();
+};
+
+/** Zonas sugeridas para Generar servicio: las configuradas y las ya usadas */
+const getZoneSuggestions = async (settings) => {
+  const { rows } = await pool.query(`
+    SELECT DISTINCT zone FROM (
+      SELECT service_zone AS zone FROM home_service_requests WHERE service_zone IS NOT NULL AND service_zone <> ''
+      UNION SELECT district FROM home_service_requests WHERE district IS NOT NULL AND district <> ''
+    ) z
+    ORDER BY zone
+    LIMIT 80
+  `);
+  const configured = settings.zones.filter((z) => z.active !== false).map((z) => z.label);
+  return [...new Set([...configured, ...rows.map((r) => r.zone)])];
 };
 
 /** Lo que ve el cliente en el formulario: solo opciones activas, tarifas y fechas permitidas */
@@ -265,7 +277,7 @@ const getClientCatalog = async (userId = null) => {
     is_enabled: settings.is_enabled,
     kitchen_types: kitchenTypes,
     cleaning_types: cleaningTypes,
-    time_slots: settings.time_slots.filter((s) => s.active),
+    time_slots: settings.time_slots.filter((s) => s.active).map(({ code, label, range }) => ({ code, label, range })),
     rates,
     price_note: settings.price_note,
     min_date: addDays(today, settings.min_days_ahead),
@@ -295,7 +307,9 @@ const REQUEST_SELECT = `
     c.address AS customer_address,
     c.district AS customer_district,
     w.full_name AS worker_name,
-    w.phone AS worker_phone
+    w.phone AS worker_phone,
+    (SELECT COUNT(*)::int FROM home_service_items i
+      WHERE i.request_id = r.id AND i.status = 'active' AND i.approval_status = 'PENDIENTE') AS pending_approvals
   FROM home_service_requests r
   JOIN customers c ON c.id = r.customer_id
   JOIN users cu ON cu.id = c.user_id
@@ -310,21 +324,44 @@ const paymentStatusOf = (row) => {
   return paid > 0 ? 'PARCIAL' : 'PENDIENTE';
 };
 
+/** Detalle del trabajo para listas: tipo de limpieza o tipo de mantenimiento */
+const workLabelOf = (row) => (row.service_kind === 'MANTENIMIENTO_REPARACION'
+  ? (row.work_type_label || 'Mantenimiento y reparación')
+  : (row.cleaning_type_label || 'Lavado de cocina'));
+
 const decorate = (row) => {
   if (!row) return row;
   const finalPrice = row.final_price === null || row.final_price === undefined ? null : Number(row.final_price);
   const paid = Number(row.amount_paid || 0);
+  const itemsCost = Number(row.materials_cost || 0);
+  const laborCost = Number(row.labor_cost || 0);
+  const otherCosts = Number(row.other_costs || 0);
+  const totalCost = round2(itemsCost + laborCost + otherCosts);
+  const profit = finalPrice === null ? null : round2(finalPrice - totalCost);
   return {
     ...row,
     final_price: finalPrice,
-    estimated_price: row.estimated_price === null ? null : Number(row.estimated_price),
-    agreed_price: row.agreed_price === null ? null : Number(row.agreed_price),
+    estimated_price: row.estimated_price === null || row.estimated_price === undefined ? null : Number(row.estimated_price),
+    agreed_price: row.agreed_price === null || row.agreed_price === undefined ? null : Number(row.agreed_price),
     amount_paid: paid,
-    materials_cost: Number(row.materials_cost || 0),
-    other_costs: Number(row.other_costs || 0),
+    materials_cost: itemsCost,
+    items_cost: itemsCost,
+    technician_labor_cost: Number(row.technician_labor_cost || 0),
+    helper_labor_cost: Number(row.helper_labor_cost || 0),
+    labor_cost: laborCost,
+    labor_hours: row.labor_hours === null || row.labor_hours === undefined ? null : Number(row.labor_hours),
+    other_costs: otherCosts,
+    total_cost: totalCost,
+    profit,
+    margin: finalPrice > 0 ? round2((profit / finalPrice) * 100) : null,
     balance_due: finalPrice === null ? null : Math.max(0, round2(finalPrice - paid)),
     payment_status: paymentStatusOf(row),
-    status_label: STATUS_LABELS[row.status] || row.status
+    status_label: STATUS_LABELS[row.status] || row.status,
+    kind_label: kindLabel(row.service_kind),
+    work_label: workLabelOf(row),
+    pending_approvals: Number(row.pending_approvals || 0),
+    is_available: row.status === 'CONFIRMADO' && !row.worker_id && row.is_published === true,
+    needs_assignment: row.status === 'CONFIRMADO' && !row.worker_id && row.is_published !== true
   };
 };
 
@@ -368,11 +405,18 @@ const getRequestRow = async (id, conn = pool) => {
 const getRequestDetail = async (id) => {
   const request = await getRequestRow(id);
   if (!request) return null;
-  const [events, payments] = await Promise.all([getEvents(id), getPayments(id)]);
-  return { ...request, events, payments };
+  const [events, payments, items, returnedBy] = await Promise.all([
+    getEvents(id),
+    getPayments(id),
+    costs.listItems(id),
+    request.last_returned_by
+      ? pool.query('SELECT full_name FROM users WHERE id = $1', [request.last_returned_by]).then((r) => r.rows[0]?.full_name || null)
+      : Promise.resolve(null)
+  ]);
+  return { ...request, events, payments, items, last_returned_by_name: returnedBy };
 };
 
-const buildListFilters = (filters, { skipStatus = false } = {}) => {
+const buildListFilters = (filters, { skipStatus = false, skipQueue = false } = {}) => {
   const params = [];
   const where = [];
   const addParam = (value) => {
@@ -380,19 +424,32 @@ const buildListFilters = (filters, { skipStatus = false } = {}) => {
     return `$${params.length}`;
   };
 
-  if (!skipStatus && filters.status) {
+  if (!skipStatus && filters.status && filters.status !== 'TODAS') {
     if (filters.status === 'ABIERTAS') {
       where.push(`r.status NOT IN ('FINALIZADO', 'CANCELADO')`);
+    } else if (filters.status === 'HISTORIAL') {
+      where.push(`r.status IN ('FINALIZADO', 'CANCELADO')`);
     } else {
       const statuses = String(filters.status).split(',').filter((s) => STATUS_LABELS[s]);
       if (statuses.length) where.push(`r.status = ANY(${addParam(statuses)}::varchar[])`);
     }
   }
+  if (!skipQueue && filters.queue) {
+    if (filters.queue === 'DISPONIBLES') where.push(`r.status = 'CONFIRMADO' AND r.worker_id IS NULL AND r.is_published`);
+    if (filters.queue === 'POR_ASIGNAR') where.push(`r.status = 'CONFIRMADO' AND r.worker_id IS NULL AND NOT r.is_published`);
+    if (filters.queue === 'DEVUELTOS') where.push(`r.status = 'CONFIRMADO' AND r.worker_id IS NULL AND r.return_count > 0`);
+    if (filters.queue === 'APROBACIONES') {
+      where.push(`EXISTS (SELECT 1 FROM home_service_items i WHERE i.request_id = r.id AND i.status = 'active' AND i.approval_status = 'PENDIENTE')`);
+    }
+  }
+  if (KIND_CODES.includes(filters.service_kind)) where.push(`r.service_kind = ${addParam(filters.service_kind)}`);
+  if (['APP', 'OFICINA'].includes(filters.origin)) where.push(`r.origin = ${addParam(filters.origin)}`);
   const workerId = toInt(filters.worker_id);
   if (workerId) where.push(`r.worker_id = ${addParam(workerId)}`);
   const customerId = toInt(filters.customer_id);
   if (customerId) where.push(`r.customer_id = ${addParam(customerId)}`);
   if (filters.cleaning_type) where.push(`r.cleaning_type = ${addParam(String(filters.cleaning_type).slice(0, 40))}`);
+  if (filters.zone) where.push(`COALESCE(r.service_zone, r.district, '') ILIKE ${addParam(`%${String(filters.zone).slice(0, 80)}%`)}`);
   if (filters.payment === 'PENDIENTE') {
     where.push(`r.status = 'FINALIZADO' AND COALESCE(r.agreed_price, r.estimated_price, 0) - r.amount_paid > 0.005`);
   }
@@ -402,12 +459,19 @@ const buildListFilters = (filters, { skipStatus = false } = {}) => {
   if (isValidDate(filters.service_to)) where.push(`COALESCE(r.scheduled_date, r.preferred_date) <= ${addParam(filters.service_to)}::date`);
 
   if (filters.q) {
-    const haystack = normalizeSql(`concat_ws(' ', r.code, cu.full_name, cu.phone, ${digitsSql('cu.phone')}, c.dni, r.address, r.district, r.contact_phone, w.full_name, r.kitchen_type_label, r.cleaning_type_label)`);
+    const haystack = normalizeSql(`concat_ws(' ', r.code, cu.full_name, cu.phone, ${digitsSql('cu.phone')}, c.dni, r.address, r.district, r.contact_phone, w.full_name, r.kitchen_type_label, r.cleaning_type_label, r.work_type_label, r.service_zone)`);
     where.push(...searchConditions(filters.q, addParam, haystack));
   }
 
   return { params, where, addParam };
 };
+
+const FROM_JOINS = `
+  FROM home_service_requests r
+  JOIN customers c ON c.id = r.customer_id
+  JOIN users cu ON cu.id = c.user_id
+  LEFT JOIN users w ON w.id = r.worker_id
+`;
 
 const listRequests = async (filters = {}) => {
   const page = Math.max(1, toInt(filters.page) || 1);
@@ -416,7 +480,7 @@ const listRequests = async (filters = {}) => {
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
   const order = filters.sort === 'service'
-    ? 'COALESCE(r.scheduled_date, r.preferred_date) ASC NULLS LAST, r.id ASC'
+    ? 'COALESCE(r.scheduled_date, r.preferred_date) ASC NULLS LAST, r.scheduled_time ASC NULLS LAST, r.id ASC'
     : 'r.date_time_registration DESC, r.id DESC';
 
   const { rows } = await pool.query(`
@@ -429,35 +493,48 @@ const listRequests = async (filters = {}) => {
   // Totales del mismo filtro (sin paginar)
   const { params: cParams, where: cWhere } = buildListFilters(filters);
   const { rows: totalRows } = await pool.query(`
-    SELECT COUNT(*)::int AS total
-    FROM home_service_requests r
-    JOIN customers c ON c.id = r.customer_id
-    JOIN users cu ON cu.id = c.user_id
-    LEFT JOIN users w ON w.id = r.worker_id
+    SELECT COUNT(*)::int AS total ${FROM_JOINS}
     ${cWhere.length ? `WHERE ${cWhere.join(' AND ')}` : ''}
   `, cParams);
 
   // Contadores por estado con los demás filtros (para las pestañas)
   const { params: sParams, where: sWhere } = buildListFilters(filters, { skipStatus: true });
   const { rows: countRows } = await pool.query(`
-    SELECT r.status, COUNT(*)::int AS count
-    FROM home_service_requests r
-    JOIN customers c ON c.id = r.customer_id
-    JOIN users cu ON cu.id = c.user_id
-    LEFT JOIN users w ON w.id = r.worker_id
+    SELECT r.status, COUNT(*)::int AS count ${FROM_JOINS}
     ${sWhere.length ? `WHERE ${sWhere.join(' AND ')}` : ''}
     GROUP BY r.status
   `, sParams);
 
+  // Colas de trabajo (publicados, por asignar, devueltos, aprobaciones) con los demás filtros
+  const { params: qParams, where: qWhere } = buildListFilters({ ...filters, status: undefined }, { skipQueue: true });
+  const { rows: queueRows } = await pool.query(`
+    SELECT
+      COUNT(*) FILTER (WHERE r.status = 'CONFIRMADO' AND r.worker_id IS NULL AND r.is_published)::int AS disponibles,
+      COUNT(*) FILTER (WHERE r.status = 'CONFIRMADO' AND r.worker_id IS NULL AND NOT r.is_published)::int AS por_asignar,
+      COUNT(*) FILTER (WHERE r.status = 'CONFIRMADO' AND r.worker_id IS NULL AND r.return_count > 0)::int AS devueltos,
+      COUNT(*) FILTER (WHERE EXISTS (
+        SELECT 1 FROM home_service_items i WHERE i.request_id = r.id AND i.status = 'active' AND i.approval_status = 'PENDIENTE'
+      ))::int AS aprobaciones
+    ${FROM_JOINS}
+    ${qWhere.length ? `WHERE ${qWhere.join(' AND ')}` : ''}
+  `, qParams);
+
   const counts = Object.fromEntries(Object.keys(STATUS_LABELS).map((s) => [s, 0]));
   for (const row of countRows) counts[row.status] = row.count;
-  counts.ABIERTAS = Object.entries(counts).filter(([s]) => !FINAL_STATUSES.includes(s) && s !== 'ABIERTAS').reduce((sum, [, n]) => sum + n, 0);
+  counts.ABIERTAS = Object.entries(counts).filter(([s]) => !FINAL_STATUSES.includes(s) && STATUS_LABELS[s]).reduce((sum, [, n]) => sum + n, 0);
+  counts.HISTORIAL = counts.FINALIZADO + counts.CANCELADO;
   counts.TODAS = Object.entries(counts).filter(([s]) => STATUS_LABELS[s]).reduce((sum, [, n]) => sum + n, 0);
 
   const total = totalRows[0]?.total || 0;
   return {
     data: rows.map(decorate),
     counts,
+    queues: {
+      DISPONIBLES: queueRows[0]?.disponibles || 0,
+      POR_ASIGNAR: queueRows[0]?.por_asignar || 0,
+      DEVUELTOS: queueRows[0]?.devueltos || 0,
+      APROBACIONES: queueRows[0]?.aprobaciones || 0
+    },
     pagination: { page, limit, total, pages: Math.max(1, Math.ceil(total / limit)) }
   };
 };
@@ -484,24 +561,10 @@ const listCustomerHistory = async (customerId) => {
   };
 };
 
-/** Trabajadores que pueden atender (rol REPARTIDOR activos) con su carga y caja */
-const listWorkers = async () => {
-  const { rows } = await pool.query(`
-    SELECT u.id, u.full_name, u.phone,
-      EXISTS (
-        SELECT 1 FROM cash_registers cr
-        WHERE cr.user_id = u.id AND cr.register_status = 'ABIERTA' AND cr.status = 'active'
-      ) AS has_open_register,
-      (
-        SELECT COUNT(*)::int FROM home_service_requests r
-        WHERE r.worker_id = u.id AND r.status IN ('ASIGNADO', 'EN_CAMINO', 'EN_PROCESO')
-      ) AS active_services
-    FROM users u
-    JOIN roles ro ON ro.id = u.role_id
-    WHERE u.status = 'active' AND UPPER(ro.code) = 'REPARTIDOR'
-    ORDER BY u.full_name ASC
-  `);
-  return rows;
+/** Repartidores con habilitación, caja, situación y agenda (Gerencia / Base) */
+const listWorkers = async (query = {}) => {
+  const settings = await getSettings();
+  return availability.listAvailability(query, settings);
 };
 
 // ------------------------------------------------------------
@@ -510,11 +573,14 @@ const listWorkers = async () => {
 
 const CUSTOMER_FIELDS = (row) => {
   if (!row) return row;
-  const showWorker = ['ASIGNADO', 'EN_CAMINO', 'EN_PROCESO', 'FINALIZADO'].includes(row.status);
+  const showWorker = ['ASIGNADO', 'EN_CAMINO', 'EN_DOMICILIO', 'EN_PROCESO', 'FINALIZADO'].includes(row.status);
   return {
     id: row.id,
     code: row.code,
     service_kind: row.service_kind,
+    kind_label: row.kind_label,
+    work_label: row.work_label,
+    origin: row.origin,
     status: row.status,
     status_label: row.status_label,
     kitchen_type: row.kitchen_type,
@@ -522,6 +588,8 @@ const CUSTOMER_FIELDS = (row) => {
     kitchen_type_other: row.kitchen_type_other,
     cleaning_type: row.cleaning_type,
     cleaning_type_label: row.cleaning_type_label,
+    work_type_label: row.work_type_label,
+    work_description: row.work_description,
     address: row.address,
     district: row.district,
     reference: row.reference,
@@ -530,7 +598,7 @@ const CUSTOMER_FIELDS = (row) => {
     preferred_slot: row.preferred_slot,
     preferred_slot_label: row.preferred_slot_label,
     photo_path: row.photo_path,
-    notes: row.notes,
+    notes: row.origin === 'OFICINA' ? null : row.notes,
     estimated_price: row.estimated_price,
     requires_quote: row.requires_quote,
     agreed_price: row.agreed_price,
@@ -545,8 +613,9 @@ const CUSTOMER_FIELDS = (row) => {
     worker_name: showWorker ? row.worker_name : null,
     worker_phone: showWorker && row.status !== 'FINALIZADO' ? row.worker_phone : null,
     confirmed_at: row.confirmed_at,
-    assigned_at: row.assigned_at,
+    assigned_at: showWorker ? row.assigned_at : null,
     on_the_way_at: row.on_the_way_at,
+    arrived_at: row.arrived_at,
     started_at: row.started_at,
     finished_at: row.finished_at,
     cancelled_at: row.cancelled_at,
@@ -554,8 +623,9 @@ const CUSTOMER_FIELDS = (row) => {
     before_photos: row.status === 'FINALIZADO' ? row.before_photos : [],
     after_photos: row.status === 'FINALIZADO' ? row.after_photos : [],
     worker_notes: row.status === 'FINALIZADO' ? row.worker_notes : null,
+    work_done: row.status === 'FINALIZADO' ? row.work_done : null,
     created_at: row.date_time_registration,
-    can_cancel: CUSTOMER_CANCELLABLE.includes(row.status),
+    can_cancel: CUSTOMER_CANCELLABLE.includes(row.status) && !row.worker_id,
     can_accept_price: row.status === 'EN_EVALUACION' && row.agreed_price !== null && !row.price_accepted_by_customer
   };
 };
@@ -585,7 +655,7 @@ const uploadImage = async (keyPrefix, file) => {
   return `/uploads/${key}`;
 };
 
-/** Nueva solicitud desde la App del cliente */
+/** Nueva solicitud de lavado desde la App del cliente */
 const createRequest = async (userId, payload, file) => {
   const customer = await requireCustomer(userId);
   const settings = await getSettings();
@@ -662,23 +732,21 @@ const createRequest = async (userId, payload, file) => {
   // La foto se sube antes de guardar (si falla la subida, no se registra la solicitud)
   const photoPath = file ? await uploadImage(`home_services/requests/customer_${customer.id}`, file) : null;
 
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
+  const id = await withTransaction(async (client) => {
     const { rows } = await client.query(`
       INSERT INTO home_service_requests (
-        code, service_kind, customer_id, status,
+        code, service_kind, origin, customer_id, status,
         kitchen_type, kitchen_type_label, kitchen_type_other,
         cleaning_type, cleaning_type_label,
         address, district, reference, latitude, longitude, uses_registered_address, contact_phone,
         preferred_date, preferred_slot, preferred_slot_label, photo_path, notes,
-        estimated_price, requires_quote, user_id_registration
+        estimated_price, requires_quote, estimated_minutes, user_id_registration
       ) VALUES (
-        'LC-' || LPAD(nextval('home_service_code_seq')::text, 5, '0'), 'LAVADO_COCINA', $1, 'PENDIENTE',
+        '${SERVICE_KINDS.LAVADO_COCINA.prefix}-' || LPAD(nextval('home_service_code_seq')::text, 5, '0'), 'LAVADO_COCINA', 'APP', $1, 'PENDIENTE',
         $2, $3, $4, $5, $6,
         $7, $8, $9, $10, $11, $12, $13,
         $14::date, $15, $16, $17, $18,
-        $19, $20, $21
+        $19, $20, $21, $22
       )
       RETURNING id
     `, [
@@ -687,32 +755,24 @@ const createRequest = async (userId, payload, file) => {
       cleaning.code, cleaning.label,
       address, district, reference, latitude, longitude, useRegistered, contactPhone,
       payload.preferred_date, slot.code, slotLabel(slot), photoPath, notes,
-      estimatedPrice, estimatedPrice === null, userId
+      estimatedPrice, estimatedPrice === null, settings.durations.LAVADO_COCINA, userId
     ]);
-    const id = rows[0].id;
-    await addEvent(client, id, {
+    await addEvent(client, rows[0].id, {
       type: 'CREADO',
       to: 'PENDIENTE',
-      message: estimatedPrice === null ? 'Solicitud registrada · pendiente de cotización' : `Solicitud registrada · precio estimado ${formatMoney(estimatedPrice)}`,
+      message: estimatedPrice === null ? 'Solicitud registrada desde la App · pendiente de cotización' : `Solicitud registrada desde la App · precio estimado ${formatMoney(estimatedPrice)}`,
       userId,
       role: 'CLIENTE'
     });
-    await client.query('COMMIT');
-    return { request: await getForCustomer(userId, id), created: true };
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
-  }
+    return rows[0].id;
+  });
+  return { request: await getForCustomer(userId, id), created: true };
 };
 
 /** El cliente acepta el precio cotizado → Confirmado */
 const acceptPrice = async (userId, id) => {
   const customer = await requireCustomer(userId);
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
+  await withTransaction(async (client) => {
     const { rows } = await client.query(`
       UPDATE home_service_requests
       SET status = 'CONFIRMADO', price_accepted_by_customer = true, price_accepted_at = NOW(),
@@ -726,13 +786,7 @@ const acceptPrice = async (userId, id) => {
       message: `El cliente aceptó el precio de ${formatMoney(rows[0].agreed_price)} desde la App`,
       userId, role: 'CLIENTE'
     });
-    await client.query('COMMIT');
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
-  }
+  });
   return getForCustomer(userId, id);
 };
 
@@ -740,62 +794,34 @@ const cancelByCustomer = async (userId, id, reasonIn) => {
   const customer = await requireCustomer(userId);
   const reason = cleanText(reasonIn, 300);
   if (reason.length < 3) throw new HomeServiceError('Cuéntanos el motivo de la cancelación');
-  const client = await pool.connect();
   let previous;
-  try {
-    await client.query('BEGIN');
+  let wasPublished = false;
+  await withTransaction(async (client) => {
     const { rows: current } = await client.query(
-      'SELECT status, amount_paid FROM home_service_requests WHERE id = $1 AND customer_id = $2 FOR UPDATE',
+      'SELECT status, amount_paid, worker_id, is_published, service_kind FROM home_service_requests WHERE id = $1 AND customer_id = $2 FOR UPDATE',
       [id, customer.id]
     );
     if (!current[0]) throw new HomeServiceError('Solicitud no encontrada', 404);
     previous = current[0].status;
-    if (!CUSTOMER_CANCELLABLE.includes(previous)) {
+    wasPublished = current[0].is_published;
+    if (!CUSTOMER_CANCELLABLE.includes(previous) || current[0].worker_id) {
       throw new HomeServiceError('El servicio ya fue programado con un trabajador. Para cancelarlo comunícate con nosotros.', 409);
     }
     if (Number(current[0].amount_paid) > 0) throw new HomeServiceError('Esta solicitud tiene pagos registrados. Comunícate con nosotros para cancelarla.', 409);
     await client.query(`
       UPDATE home_service_requests
-      SET status = 'CANCELADO', cancelled_at = NOW(), cancelled_by = $2, cancel_reason = $3,
+      SET status = 'CANCELADO', cancelled_at = NOW(), cancelled_by = $2, cancel_reason = $3, is_published = false,
           user_id_modification = $2, date_time_modification = NOW()
       WHERE id = $1
     `, [id, userId, `Cancelado por el cliente: ${reason}`.slice(0, 300)]);
     await addEvent(client, id, { type: 'ESTADO', from: previous, to: 'CANCELADO', message: `Cancelado por el cliente: ${reason}`, userId, role: 'CLIENTE' });
-    await client.query('COMMIT');
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
-  }
-  return { request: await getForCustomer(userId, id), previousStatus: previous };
+  });
+  return { request: await getForCustomer(userId, id), previousStatus: previous, wasPublished };
 };
 
 // ------------------------------------------------------------
 // Gerencia / Base
 // ------------------------------------------------------------
-
-/** Bloquea la fila y devuelve el estado actual (dentro de una transacción) */
-const lockRequest = async (client, id) => {
-  const { rows } = await client.query('SELECT * FROM home_service_requests WHERE id = $1 FOR UPDATE', [id]);
-  if (!rows[0]) throw new HomeServiceError('Solicitud no encontrada', 404);
-  return rows[0];
-};
-
-const withTransaction = async (fn) => {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const result = await fn(client);
-    await client.query('COMMIT');
-    return result;
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
-  }
-};
 
 /** Pasar a evaluación (Base revisa la cocina y el precio) */
 const startEvaluation = async (id, user) => withTransaction(async (client) => {
@@ -829,7 +855,7 @@ const setPrice = async (id, user, payload) => withTransaction(async (client) => 
   const previousPrice = current.agreed_price === null ? null : Number(current.agreed_price);
   await client.query(`
     UPDATE home_service_requests
-    SET agreed_price = $2, status = $3::varchar,
+    SET agreed_price = $2, status = $3::varchar, requires_quote = false,
         price_accepted_by_customer = CASE WHEN $3::varchar = 'EN_EVALUACION' THEN false ELSE price_accepted_by_customer END,
         price_accepted_at = CASE WHEN $3::varchar = 'EN_EVALUACION' THEN NULL ELSE price_accepted_at END,
         user_id_modification = $4, date_time_modification = NOW()
@@ -843,7 +869,7 @@ const setPrice = async (id, user, payload) => withTransaction(async (client) => 
     userId: user.id,
     role: user.role
   });
-  return { previousStatus: current.status, status: nextStatus, price, priceChanged: previousPrice !== price };
+  return { previousStatus: current.status, status: nextStatus, price, priceChanged: previousPrice !== price, origin: current.origin };
 });
 
 /** Confirmar el servicio (el cliente aceptó, p. ej. por teléfono) */
@@ -855,7 +881,7 @@ const confirmRequest = async (id, user, payload = {}) => withTransaction(async (
   if (price === null) throw new HomeServiceError('Coordina e ingresa el precio antes de confirmar el servicio');
   await client.query(`
     UPDATE home_service_requests
-    SET status = 'CONFIRMADO', agreed_price = $2, confirmed_at = NOW(), confirmed_by = $3,
+    SET status = 'CONFIRMADO', agreed_price = $2, requires_quote = false, confirmed_at = NOW(), confirmed_by = $3,
         user_id_modification = $3, date_time_modification = NOW()
     WHERE id = $1
   `, [id, price, user.id]);
@@ -867,17 +893,229 @@ const confirmRequest = async (id, user, payload = {}) => withTransaction(async (
   return { previousStatus: current.status, price };
 });
 
-const findActiveWorker = async (client, workerId) => {
-  const { rows } = await client.query(`
-    SELECT u.id, u.full_name FROM users u JOIN roles ro ON ro.id = u.role_id
-    WHERE u.id = $1 AND u.status = 'active' AND UPPER(ro.code) = 'REPARTIDOR'
-  `, [workerId]);
-  if (!rows[0]) throw new HomeServiceError('Selecciona un trabajador activo');
-  return rows[0];
+/** Lee y valida fecha, hora/horario y duración de una programación */
+const parseScheduleInput = (payload, settings, kind, current = null) => {
+  if (!isValidDate(payload.scheduled_date)) throw new HomeServiceError('Selecciona la fecha de atención');
+  const today = limaToday();
+  if (payload.scheduled_date < today) throw new HomeServiceError('La fecha de atención no puede ser anterior a hoy');
+
+  let time = null;
+  if (payload.scheduled_time) {
+    if (!isValidTime(String(payload.scheduled_time).slice(0, 5))) throw new HomeServiceError('La hora no es válida');
+    time = String(payload.scheduled_time).slice(0, 5);
+    if (payload.scheduled_date === today && timeToMinutes(time) < limaNowMinutes() - 30) {
+      throw new HomeServiceError('Esa hora de hoy ya pasó: elige una hora posterior');
+    }
+  }
+
+  let slot = null;
+  if (payload.scheduled_slot) {
+    slot = settings.time_slots.find((s) => s.code === payload.scheduled_slot) || null;
+    if (!slot) throw new HomeServiceError('Selecciona un horario válido');
+  } else if (time) {
+    slot = slotForTime(settings, time);
+  }
+  if (!slot && !time) throw new HomeServiceError('Indica la hora o el horario de atención');
+
+  const minutesIn = payload.estimated_minutes === undefined || payload.estimated_minutes === null || payload.estimated_minutes === ''
+    ? (current?.estimated_minutes || settings.durations[kind])
+    : Number(payload.estimated_minutes);
+  if (!Number.isInteger(minutesIn) || minutesIn < 15 || minutesIn > 720) throw new HomeServiceError('La duración estimada debe estar entre 15 y 720 minutos');
+
+  return {
+    date: payload.scheduled_date,
+    time,
+    slot,
+    slotLabelText: slot ? slotLabel(slot) : (time ? `Hora ${formatMinutes(timeToMinutes(time))}` : null),
+    minutes: minutesIn
+  };
 };
 
-/** Programar fecha/horario y asignar (o reasignar / quitar) al trabajador responsable */
+const whenText = (date, slot, time) => `${formatDateEs(date)}${slot ? ` · ${slot.label}` : ''}${time ? ` ${formatMinutes(timeToMinutes(time))}` : ''}`;
+
+/** Bloquea la agenda del repartidor mientras se le asigna o acepta un servicio */
+const lockWorkerAgenda = (client, workerId) => client.query('SELECT pg_advisory_xact_lock($1::int, $2::int)', [ACCEPT_LOCK_NAMESPACE, workerId]);
+
+/**
+ * GENERAR SERVICIO (Gerencia / Base): cliente existente (búsqueda universal), tipo de servicio,
+ * descripción, fecha y hora, zona, y despacho: publicarlo para que un repartidor habilitado lo
+ * tome, asignarlo directamente o dejarlo por asignar.
+ */
+const createByStaff = async (user, payload) => {
+  const kind = String(payload.service_kind || '').toUpperCase();
+  if (!SERVICE_KINDS[kind]) throw new HomeServiceError('Elige el tipo de servicio');
+  const customerId = toInt(payload.customer_id);
+  if (!customerId) throw new HomeServiceError('Busca y selecciona al cliente');
+  const settings = await getSettings();
+
+  const { rows: customerRows } = await pool.query(`
+    SELECT c.id, c.address, c.district, c.reference, c.latitude, c.longitude, u.full_name, u.phone
+    FROM customers c JOIN users u ON u.id = c.user_id
+    WHERE c.id = $1 AND c.status = 'active'
+  `, [customerId]);
+  const customer = customerRows[0];
+  if (!customer) throw new HomeServiceError('El cliente no existe o está inactivo', 404);
+
+  // Qué se va a hacer
+  let kitchen = null;
+  let kitchenOther = cleanText(payload.kitchen_type_other, 120) || null;
+  let cleaning = null;
+  let workType = null;
+  let estimatedPrice = null;
+  if (payload.kitchen_type) {
+    kitchen = settings.kitchen_types.find((k) => k.code === payload.kitchen_type) || null;
+    if (!kitchen) throw new HomeServiceError('Selecciona un tipo de cocina válido');
+  }
+  if (kind === 'LAVADO_COCINA') {
+    if (!kitchen) throw new HomeServiceError('Selecciona el tipo de cocina');
+    if (kitchen.needs_detail && (!kitchenOther || kitchenOther.length < 3)) throw new HomeServiceError('Describe el tipo de cocina');
+    cleaning = settings.cleaning_types.find((c) => c.code === payload.cleaning_type) || null;
+    if (!cleaning) throw new HomeServiceError('Selecciona el tipo de limpieza');
+    estimatedPrice = lookupRate(settings, kitchen.code, cleaning.code);
+  } else {
+    workType = settings.maintenance_types.find((t) => t.code === payload.work_type) || null;
+    if (!workType) throw new HomeServiceError('Selecciona el tipo de trabajo');
+    estimatedPrice = workType.price === null || workType.price === undefined || workType.price === '' ? null : round2(workType.price);
+  }
+  if (!kitchen) kitchenOther = null;
+  const description = cleanMultiline(payload.work_description, 1500);
+  if (kind === 'MANTENIMIENTO_REPARACION' && description.length < 5) throw new HomeServiceError('Describe el trabajo a realizar (falla, repuesto, etc.)');
+
+  // Cuándo y dónde
+  if (!payload.scheduled_time) throw new HomeServiceError('Indica la hora de atención');
+  const schedule = parseScheduleInput(payload, settings, kind);
+  const zone = cleanText(payload.service_zone, 80);
+  if (zone.length < 2) throw new HomeServiceError('Indica la zona de atención');
+
+  const useRegistered = !(payload.use_registered_address === false || payload.use_registered_address === 'false');
+  let address;
+  let district;
+  let reference;
+  let latitude = null;
+  let longitude = null;
+  if (useRegistered) {
+    address = cleanText(customer.address, 300);
+    if (!address) throw new HomeServiceError('El cliente no tiene dirección registrada: escribe la dirección del servicio');
+    district = cleanText(customer.district, 100) || null;
+    reference = cleanText(customer.reference, 300) || null;
+    latitude = customer.latitude;
+    longitude = customer.longitude;
+  } else {
+    address = cleanText(payload.address, 300);
+    if (address.length < 5) throw new HomeServiceError('Escribe la dirección del servicio');
+    district = cleanText(payload.district, 100) || null;
+    reference = cleanText(payload.reference, 300) || null;
+  }
+  const contactPhone = cleanText(payload.contact_phone, 20).replace(/[^\d+ ]/g, '') || customer.phone || null;
+  const agreedPrice = parseMoney(payload.agreed_price, 'el precio del servicio');
+  const notes = cleanMultiline(payload.notes, 1000) || null;
+  const staffNotes = cleanMultiline(payload.staff_notes, 1500) || null;
+
+  const dispatch = ['PUBLICAR', 'ASIGNAR', 'GUARDAR'].includes(payload.dispatch) ? payload.dispatch : 'PUBLICAR';
+  const workerId = dispatch === 'ASIGNAR' ? toInt(payload.worker_id) : null;
+  if (dispatch === 'ASIGNAR' && !workerId) throw new HomeServiceError('Selecciona el repartidor que atenderá el servicio');
+
+  // Doble clic: el mismo servicio generado hace menos de 2 minutos es el mismo
+  const { rows: duplicates } = await pool.query(`
+    SELECT id FROM home_service_requests
+    WHERE customer_id = $1 AND service_kind = $2 AND origin = 'OFICINA'
+      AND scheduled_date = $3::date AND scheduled_time = $4::time
+      AND status NOT IN ('FINALIZADO', 'CANCELADO')
+      AND date_time_registration > NOW() - INTERVAL '2 minutes'
+    ORDER BY id DESC LIMIT 1
+  `, [customer.id, kind, schedule.date, schedule.time]);
+  if (duplicates[0]) return { id: duplicates[0].id, created: false, dispatch, workerId: null };
+
+  return withTransaction(async (client) => {
+    let worker = null;
+    let forced = [];
+    if (workerId) {
+      await lockWorkerAgenda(client, workerId);
+      worker = await availability.requireWorker(client, workerId, kind);
+      const result = await availability.assertNoConflicts(client, {
+        workerId,
+        workerName: worker.full_name,
+        request: { id: null, service_kind: kind, scheduled_date: schedule.date, scheduled_time: schedule.time, estimated_minutes: schedule.minutes },
+        settings,
+        force: payload.force === true
+      });
+      forced = result.hard || [];
+    }
+    const publish = dispatch === 'PUBLICAR';
+    const status = worker ? 'ASIGNADO' : 'CONFIRMADO';
+    const finalPrice = agreedPrice ?? estimatedPrice;
+    const codePrefix = SERVICE_KINDS[kind].prefix; // constante MR / LC
+
+    const { rows } = await client.query(`
+      INSERT INTO home_service_requests (
+        code, service_kind, origin, customer_id, status,
+        kitchen_type, kitchen_type_label, kitchen_type_other, cleaning_type, cleaning_type_label,
+        work_type, work_type_label, work_description,
+        address, district, reference, latitude, longitude, uses_registered_address, contact_phone,
+        preferred_date, preferred_slot, preferred_slot_label, notes, staff_notes,
+        estimated_price, requires_quote, agreed_price,
+        scheduled_date, scheduled_slot, scheduled_slot_label, scheduled_time, estimated_minutes, service_zone,
+        worker_id, assigned_by, assigned_at, accepted_via,
+        confirmed_at, confirmed_by,
+        is_published, published_at, published_by,
+        user_id_registration
+      ) VALUES (
+        '${codePrefix}-' || LPAD(nextval('home_service_code_seq')::text, 5, '0'), $1, 'OFICINA', $2, $3,
+        $4, $5, $6, $7, $8,
+        $9, $10, $11,
+        $12, $13, $14, $15, $16, $17, $18,
+        $19::date, $20, $21, $22, $23,
+        $24, $25, $26,
+        $19::date, $20, $21, $27::time, $28, $29,
+        $30::int, CASE WHEN $30::int IS NULL THEN NULL ELSE $31::int END, CASE WHEN $30::int IS NULL THEN NULL ELSE NOW() END,
+        CASE WHEN $30::int IS NULL THEN NULL ELSE 'OFICINA' END,
+        NOW(), $31,
+        $32, CASE WHEN $32 THEN NOW() ELSE NULL END, CASE WHEN $32 THEN $31::int ELSE NULL END,
+        $31
+      )
+      RETURNING id, code
+    `, [
+      kind, customer.id, status,
+      kitchen?.code || null, kitchen?.label || null, kitchenOther, cleaning?.code || null, cleaning?.label || null,
+      workType?.code || null, workType?.label || null, description || null,
+      address, district, reference, latitude, longitude, useRegistered, contactPhone,
+      schedule.date, schedule.slot?.code || null, schedule.slotLabelText, notes, staffNotes,
+      estimatedPrice, finalPrice === null, agreedPrice,
+      schedule.time, schedule.minutes, zone,
+      worker?.id || null, user.id,
+      publish
+    ]);
+    const { id, code } = rows[0];
+    const when = whenText(schedule.date, schedule.slot, schedule.time);
+    await addEvent(client, id, {
+      type: 'CREADO',
+      to: status,
+      message: `Servicio generado por ${user.role === 'GERENTE' ? 'Gerencia' : 'Base'} para el ${when} · zona ${zone}${finalPrice === null ? ' · precio por cotizar' : ` · ${formatMoney(finalPrice)}`}`,
+      userId: user.id,
+      role: user.role
+    });
+    if (worker) {
+      await addEvent(client, id, {
+        type: 'ASIGNACION', from: 'CONFIRMADO', to: 'ASIGNADO',
+        message: `Asignado a ${worker.full_name}${forced.length ? ` (se asignó pese al cruce con ${forced.map((c) => c.label).join(', ')})` : ''}`,
+        userId: user.id, role: user.role
+      });
+    } else if (publish) {
+      await addEvent(client, id, { type: 'PUBLICADO', message: 'Publicado para que un repartidor habilitado lo acepte', userId: user.id, role: user.role });
+    }
+    return { id, code, created: true, dispatch, workerId: worker?.id || null, published: publish, kind };
+  });
+};
+
+/**
+ * Programar fecha/hora y asignar (o reasignar / quitar) al repartidor, o publicar el servicio
+ * para que uno habilitado lo acepte. Valida habilitación y cruces de horario
+ * (force = asignar de todos modos, solo Gerencia/Base).
+ */
 const scheduleRequest = async (id, user, payload) => withTransaction(async (client) => {
+  // Mismo orden de bloqueo que acceptService (agenda del repartidor → fila) para no interbloquearse
+  const workerId = toInt(payload.worker_id);
+  if (workerId) await lockWorkerAgenda(client, workerId);
   const current = await lockRequest(client, id);
   if (!['CONFIRMADO', 'ASIGNADO'].includes(current.status)) {
     throw new HomeServiceError(current.status === 'PENDIENTE' || current.status === 'EN_EVALUACION'
@@ -885,37 +1123,52 @@ const scheduleRequest = async (id, user, payload) => withTransaction(async (clie
       : 'El servicio ya está en atención y no se puede reprogramar', 409);
   }
   const settings = await getSettings(client);
-  if (!isValidDate(payload.scheduled_date)) throw new HomeServiceError('Selecciona la fecha de atención');
-  if (payload.scheduled_date < limaToday()) throw new HomeServiceError('La fecha de atención no puede ser anterior a hoy');
-  const slot = settings.time_slots.find((s) => s.code === payload.scheduled_slot);
-  if (!slot) throw new HomeServiceError('Selecciona el horario de atención');
-  let time = null;
-  if (payload.scheduled_time) {
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(payload.scheduled_time))) throw new HomeServiceError('La hora no es válida');
-    time = String(payload.scheduled_time);
-  }
+  const schedule = parseScheduleInput(payload, settings, current.service_kind, current);
+  const zone = payload.service_zone === undefined ? current.service_zone : (cleanText(payload.service_zone, 80) || null);
 
-  const workerId = toInt(payload.worker_id);
-  const worker = workerId ? await findActiveWorker(client, workerId) : null;
-  const nextStatus = worker ? 'ASIGNADO' : 'CONFIRMADO';
   const previousWorkerId = current.worker_id;
-  const workerChanged = (previousWorkerId || null) !== (worker?.id || null);
+  const workerChanged = (previousWorkerId || null) !== (workerId || null);
+  let worker = null;
+  let forced = [];
+  if (workerId) {
+    // A un repartidor nuevo se le exige la habilitación; reprogramar al mismo no la vuelve a pedir
+    worker = await availability.requireWorker(client, workerId, workerChanged ? current.service_kind : null);
+    const result = await availability.assertNoConflicts(client, {
+      workerId,
+      workerName: worker.full_name,
+      request: { ...current, scheduled_date: schedule.date, scheduled_time: schedule.time, scheduled_slot: schedule.slot?.code || null, estimated_minutes: schedule.minutes },
+      settings,
+      force: payload.force === true
+    });
+    forced = result.hard || [];
+  }
+  const publish = !worker && payload.publish === true;
+  const nextStatus = worker ? 'ASIGNADO' : 'CONFIRMADO';
 
   await client.query(`
     UPDATE home_service_requests
     SET scheduled_date = $2::date, scheduled_slot = $3, scheduled_slot_label = $4, scheduled_time = $5::time,
-        worker_id = $6::int, status = $7::varchar,
-        assigned_by = CASE WHEN $8::boolean THEN $9::int ELSE assigned_by END,
-        assigned_at = CASE WHEN $8::boolean THEN (CASE WHEN $6::int IS NULL THEN NULL ELSE NOW() END) ELSE assigned_at END,
-        user_id_modification = $9::int, date_time_modification = NOW()
+        estimated_minutes = $6, service_zone = $7,
+        worker_id = $8::int, status = $9::varchar,
+        assigned_by = CASE WHEN $10::boolean THEN (CASE WHEN $8::int IS NULL THEN NULL ELSE $11::int END) ELSE assigned_by END,
+        assigned_at = CASE WHEN $10::boolean THEN (CASE WHEN $8::int IS NULL THEN NULL ELSE NOW() END) ELSE assigned_at END,
+        accepted_via = CASE WHEN $10::boolean THEN (CASE WHEN $8::int IS NULL THEN NULL ELSE 'OFICINA' END) ELSE accepted_via END,
+        attention_confirmed_at = CASE WHEN $10::boolean THEN NULL ELSE attention_confirmed_at END,
+        is_published = $12::boolean,
+        published_at = CASE WHEN $12::boolean THEN COALESCE(CASE WHEN is_published THEN published_at END, NOW()) ELSE NULL END,
+        published_by = CASE WHEN $12::boolean THEN COALESCE(CASE WHEN is_published THEN published_by END, $11::int) ELSE NULL END,
+        user_id_modification = $11::int, date_time_modification = NOW()
     WHERE id = $1
-  `, [id, payload.scheduled_date, slot.code, slotLabel(slot), time, worker?.id || null, nextStatus, workerChanged, user.id]);
+  `, [id, schedule.date, schedule.slot?.code || null, schedule.slotLabelText, schedule.time, schedule.minutes, zone,
+    worker?.id || null, nextStatus, workerChanged, user.id, publish]);
 
-  const when = `${formatDateEs(payload.scheduled_date)} · ${slot.label}${time ? ` ${time}` : ''}`;
-  let message = `Programado para el ${when}`;
-  if (workerChanged) message += worker ? ` · asignado a ${worker.full_name}` : ' · sin trabajador asignado';
+  let message = `Programado para el ${whenText(schedule.date, schedule.slot, schedule.time)}`;
+  if (workerChanged) message += worker ? ` · asignado a ${worker.full_name}` : ' · sin repartidor asignado';
+  if (forced.length) message += ` (se asignó pese al cruce con ${forced.map((c) => c.label).join(', ')})`;
+  if (publish && !current.is_published) message += ' · publicado para que un repartidor habilitado lo acepte';
+  if (!publish && current.is_published && !worker) message += ' · retirado de los disponibles';
   await addEvent(client, id, {
-    type: workerChanged ? 'ASIGNACION' : 'PROGRAMACION',
+    type: workerChanged ? 'ASIGNACION' : (publish && !current.is_published ? 'PUBLICADO' : 'PROGRAMACION'),
     from: current.status,
     to: nextStatus,
     message,
@@ -929,22 +1182,39 @@ const scheduleRequest = async (id, user, payload) => withTransaction(async (clie
     workerChanged,
     previousWorkerId,
     workerId: worker?.id || null,
+    published: publish,
+    publishedNow: publish && !current.is_published,
+    unpublished: !publish && current.is_published,
+    kind: current.service_kind,
     scheduleChanged: current.scheduled_date === null
-      || String(current.scheduled_slot || '') !== slot.code
-      || current.scheduled_time !== (time ? `${time}:00` : null)
-      || toLimaDateString(current.scheduled_date) !== payload.scheduled_date
+      || String(current.scheduled_slot || '') !== String(schedule.slot?.code || '')
+      || (current.scheduled_time ? String(current.scheduled_time).slice(0, 5) : null) !== schedule.time
+      || toDateString(current.scheduled_date) !== schedule.date
   };
 });
 
-// La columna DATE llega como Date local del servidor: se compara como YYYY-MM-DD
-const toLimaDateString = (value) => {
-  if (!value) return null;
-  if (typeof value === 'string') return value.slice(0, 10);
-  const y = value.getFullYear();
-  const m = String(value.getMonth() + 1).padStart(2, '0');
-  const d = String(value.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-};
+/** Datos operativos del servicio: descripción, observaciones para el repartidor, zona y celular */
+const updateDetails = async (id, user, payload) => withTransaction(async (client) => {
+  const current = await lockRequest(client, id);
+  if (FINAL_STATUSES.includes(current.status)) throw new HomeServiceError('El servicio ya está finalizado o cancelado', 409);
+  const next = {
+    work_description: payload.work_description === undefined ? current.work_description : (cleanMultiline(payload.work_description, 1500) || null),
+    notes: payload.notes === undefined ? current.notes : (cleanMultiline(payload.notes, 1000) || null),
+    service_zone: payload.service_zone === undefined ? current.service_zone : (cleanText(payload.service_zone, 80) || null),
+    contact_phone: payload.contact_phone === undefined ? current.contact_phone : (cleanText(payload.contact_phone, 20).replace(/[^\d+ ]/g, '') || null)
+  };
+  if (current.service_kind === 'MANTENIMIENTO_REPARACION' && (!next.work_description || next.work_description.length < 5)) {
+    throw new HomeServiceError('Describe el trabajo a realizar');
+  }
+  await client.query(`
+    UPDATE home_service_requests
+    SET work_description = $2, notes = $3, service_zone = $4, contact_phone = $5,
+        user_id_modification = $6, date_time_modification = NOW()
+    WHERE id = $1
+  `, [id, next.work_description, next.notes, next.service_zone, next.contact_phone, user.id]);
+  await addEvent(client, id, { type: 'DATOS', message: 'Datos del servicio actualizados (descripción, observaciones, zona o celular)', userId: user.id, role: user.role });
+  return { workerId: current.worker_id };
+});
 
 /** Cancelar (Gerencia / Base) indicando el motivo */
 const cancelByStaff = async (id, user, reasonIn) => withTransaction(async (client) => {
@@ -955,15 +1225,15 @@ const cancelByStaff = async (id, user, reasonIn) => withTransaction(async (clien
   if (Number(current.amount_paid) > 0) throw new HomeServiceError('La solicitud tiene pagos registrados: Gerencia debe anularlos antes de cancelar', 409);
   await client.query(`
     UPDATE home_service_requests
-    SET status = 'CANCELADO', cancelled_at = NOW(), cancelled_by = $2, cancel_reason = $3,
+    SET status = 'CANCELADO', cancelled_at = NOW(), cancelled_by = $2, cancel_reason = $3, is_published = false,
         user_id_modification = $2, date_time_modification = NOW()
     WHERE id = $1
   `, [id, user.id, reason]);
   await addEvent(client, id, { type: 'ESTADO', from: current.status, to: 'CANCELADO', message: `Cancelado: ${reason}`, userId: user.id, role: user.role });
-  return { previousStatus: current.status, workerId: current.worker_id, reason };
+  return { previousStatus: current.status, workerId: current.worker_id, reason, wasPublished: current.is_published, kind: current.service_kind };
 });
 
-/** Notas internas de coordinación (no las ve el cliente) */
+/** Notas internas de coordinación (no las ve el cliente ni el repartidor) */
 const updateStaffNotes = async (id, user, notesIn) => {
   const notes = cleanMultiline(notesIn, 1500) || null;
   const { rowCount } = await pool.query(`
@@ -972,41 +1242,6 @@ const updateStaffNotes = async (id, user, notesIn) => {
   `, [id, notes, user.id]);
   if (!rowCount) throw new HomeServiceError('Solicitud no encontrada', 404);
 };
-
-const normalizeMaterials = (input) => {
-  if (input === undefined || input === null) return [];
-  if (!Array.isArray(input)) throw new HomeServiceError('La lista de materiales no es válida');
-  if (input.length > 30) throw new HomeServiceError('Máximo 30 materiales por servicio');
-  return input
-    .map((item) => ({
-      name: cleanText(item?.name, 80),
-      quantity: cleanText(item?.quantity, 30),
-      cost: parseMoney(item?.cost, `el costo de "${cleanText(item?.name, 80) || 'material'}"`) ?? 0
-    }))
-    .filter((item) => item.name);
-};
-
-/** Gastos del servicio (materiales y otros costos) para el reporte de utilidad — solo GERENTE */
-const updateCosts = async (id, user, payload) => withTransaction(async (client) => {
-  const current = await lockRequest(client, id);
-  if (current.status === 'CANCELADO') throw new HomeServiceError('La solicitud está cancelada', 409);
-  const materials = payload.materials === undefined ? current.materials : normalizeMaterials(payload.materials);
-  const materialsCost = round2(materials.reduce((sum, m) => sum + Number(m.cost || 0), 0));
-  const otherCosts = parseMoney(payload.other_costs, 'los otros costos') ?? 0;
-  const otherNote = cleanText(payload.other_costs_note, 200) || null;
-  await client.query(`
-    UPDATE home_service_requests
-    SET materials = $2::jsonb, materials_cost = $3, other_costs = $4, other_costs_note = $5,
-        user_id_modification = $6, date_time_modification = NOW()
-    WHERE id = $1
-  `, [id, JSON.stringify(materials), materialsCost, otherCosts, otherNote, user.id]);
-  await addEvent(client, id, {
-    type: 'COSTOS',
-    message: `Gastos actualizados: materiales ${formatMoney(materialsCost)} · otros ${formatMoney(otherCosts)}`,
-    userId: user.id,
-    role: user.role
-  });
-});
 
 // ------------------------------------------------------------
 // Pagos (entran a la caja abierta de quien recibió el dinero)
@@ -1083,7 +1318,7 @@ const insertPayment = async (client, requestId, { method, amount, operationNumbe
 
 /**
  * Registrar un pago desde Gerencia / Base (p. ej. el cliente pagó después).
- * Con cash_register_user_id entra a la caja abierta de ese trabajador; sin él queda
+ * Con cash_register_user_id entra a la caja abierta de ese usuario; sin él queda
  * como pago directo a la empresa (transferencia a la cuenta, efectivo en oficina).
  */
 const registerPayment = async (id, user, payload) => withTransaction(async (client) => {
@@ -1140,36 +1375,151 @@ const voidPayment = async (paymentId, user, reasonIn) => withTransaction(async (
 });
 
 // ------------------------------------------------------------
-// Trabajador (App del repartidor)
+// Repartidor (App)
 // ------------------------------------------------------------
 
+/** El repartidor no ve notas internas, otros costos de Gerencia ni la utilidad */
 const WORKER_FIELDS = (row) => ({
   ...row,
-  // El trabajador no necesita las notas internas ni los costos de Gerencia
   staff_notes: undefined,
   other_costs: undefined,
-  other_costs_note: undefined
+  other_costs_note: undefined,
+  total_cost: undefined,
+  profit: undefined,
+  margin: undefined
 });
 
+/** Vista previa de un servicio disponible: cliente y zona, sin celular ni dirección exacta */
+const AVAILABLE_FIELDS = (row, conflict) => ({
+  id: row.id,
+  code: row.code,
+  service_kind: row.service_kind,
+  kind_label: row.kind_label,
+  work_label: row.work_label,
+  status: row.status,
+  is_available: row.is_available,
+  is_preview: true,
+  kitchen_type_label: row.kitchen_type_label,
+  kitchen_type_other: row.kitchen_type_other,
+  cleaning_type_label: row.cleaning_type_label,
+  work_type_label: row.work_type_label,
+  work_description: row.work_description,
+  notes: row.notes,
+  customer_name: row.customer_name,
+  district: row.district,
+  service_zone: row.service_zone,
+  scheduled_date: row.scheduled_date,
+  scheduled_time: row.scheduled_time,
+  scheduled_slot_label: row.scheduled_slot_label,
+  preferred_date: row.preferred_date,
+  preferred_slot_label: row.preferred_slot_label,
+  estimated_minutes: row.estimated_minutes,
+  final_price: row.final_price,
+  published_at: row.published_at,
+  conflict
+});
+
+/** Situación de la agenda del repartidor para un servicio */
+const conflictSummary = (windowObj, agendaItems, buffer) => {
+  const { hard, soft } = availability.conflictsFor(windowObj, agendaItems, buffer);
+  if (hard.length) return { status: 'OCUPADO', items: hard };
+  if (soft.length) return { status: 'POSIBLE_CRUCE', items: soft };
+  return { status: 'LIBRE', items: [] };
+};
+
+/** Servicios publicados que el repartidor puede aceptar (según su habilitación) */
+const listAvailableForWorker = async (workerId) => {
+  const skills = await availability.getWorkerSkills(workerId);
+  const kinds = KIND_CODES.filter((k) => availability.isEnabledFor(skills, k));
+  if (!kinds.length) return { data: [], enabled_kinds: [] };
+  const today = limaToday();
+  const { rows } = await pool.query(`
+    ${REQUEST_SELECT}
+    WHERE r.status = 'CONFIRMADO' AND r.worker_id IS NULL AND r.is_published
+      AND r.service_kind = ANY($1::varchar[])
+      AND COALESCE(r.scheduled_date, r.preferred_date) >= $2::date
+    ORDER BY COALESCE(r.scheduled_date, r.preferred_date) ASC, r.scheduled_time ASC NULLS LAST, r.id ASC
+    LIMIT 100
+  `, [kinds, today]);
+  const settings = await getSettings();
+  const data = rows.map(decorate);
+  const dates = [...new Set(data.map((r) => r.scheduled_date || r.preferred_date).filter(Boolean))];
+  const agendas = new Map();
+  for (const date of dates) {
+    const agenda = await availability.getAgenda(pool, [workerId], date, settings);
+    agendas.set(date, agenda.get(workerId) || []);
+  }
+  return {
+    enabled_kinds: kinds,
+    data: data.map((row) => {
+      const w = availability.serviceWindow(row, settings);
+      const conflict = conflictSummary(w, agendas.get(w?.date) || [], settings.travel_buffer_minutes);
+      return AVAILABLE_FIELDS(row, conflict);
+    })
+  };
+};
+
 const listForWorker = async (workerId, scope = 'active') => {
+  if (scope === 'available') return listAvailableForWorker(workerId);
   const isHistory = scope === 'history';
   const { rows } = await pool.query(`
     ${REQUEST_SELECT}
     WHERE r.worker_id = $1
-      AND ${isHistory ? `r.status IN ('FINALIZADO', 'CANCELADO')` : `r.status IN ('ASIGNADO', 'EN_CAMINO', 'EN_PROCESO')`}
+      AND ${isHistory ? `r.status IN ('FINALIZADO', 'CANCELADO')` : 'r.status = ANY($2::varchar[])'}
     ORDER BY ${isHistory
       ? 'COALESCE(r.finished_at, r.cancelled_at, r.date_time_registration) DESC'
-      : `CASE r.status WHEN 'EN_PROCESO' THEN 0 WHEN 'EN_CAMINO' THEN 1 ELSE 2 END, r.scheduled_date ASC NULLS LAST, r.scheduled_time ASC NULLS LAST, r.id ASC`}
+      : `CASE r.status WHEN 'EN_PROCESO' THEN 0 WHEN 'EN_DOMICILIO' THEN 1 WHEN 'EN_CAMINO' THEN 2 ELSE 3 END, r.scheduled_date ASC NULLS LAST, r.scheduled_time ASC NULLS LAST, r.id ASC`}
     LIMIT ${isHistory ? 60 : 100}
-  `, [workerId]);
-  return rows.map((row) => WORKER_FIELDS(decorate(row)));
+  `, isHistory ? [workerId] : [workerId, WORKER_BUSY_STATUSES]);
+  return { data: rows.map((row) => WORKER_FIELDS(decorate(row))) };
+};
+
+/** Resumen para el panel y el menú del repartidor */
+const workerCounters = async (workerId) => {
+  const [available, mine] = await Promise.all([
+    listAvailableForWorker(workerId),
+    pool.query('SELECT COUNT(*)::int AS n FROM home_service_requests WHERE worker_id = $1 AND status = ANY($2::varchar[])', [workerId, WORKER_BUSY_STATUSES])
+  ]);
+  return {
+    available: available.data.filter((r) => r.conflict?.status !== 'OCUPADO').length,
+    available_total: available.data.length,
+    mine: mine.rows[0].n,
+    enabled_kinds: available.enabled_kinds
+  };
 };
 
 const getForWorker = async (workerId, id) => {
   const row = await getRequestRow(id);
-  if (!row || row.worker_id !== workerId) throw new HomeServiceError('Este servicio no está asignado a ti', 404);
-  const payments = await getPayments(id);
-  return { ...WORKER_FIELDS(row), payments: payments.filter((p) => p.status === 'active') };
+  if (!row) throw new HomeServiceError('Servicio no encontrado', 404);
+  if (row.worker_id === workerId) {
+    const [payments, items, skills, settings] = await Promise.all([
+      getPayments(id),
+      costs.listItems(id),
+      availability.getWorkerSkills(workerId),
+      getSettings()
+    ]);
+    const rate = settings.labor_rates[row.service_kind] || {};
+    return {
+      ...WORKER_FIELDS(row),
+      payments: payments.filter((p) => p.status === 'active'),
+      items: items.filter((i) => i.status === 'active'),
+      can_collect: skills.can_collect,
+      can_return: WORKER_RETURNABLE.includes(row.status),
+      labor_mode: rate.mode || 'FIJO',
+      requires_inventory_approval: settings.approval_rules[row.service_kind]?.inventory === true,
+      suggested_hours: costs.elapsedHours(row.started_at),
+      items_warehouse: settings.items_warehouse
+    };
+  }
+  if (row.is_available) {
+    const skills = await availability.getWorkerSkills(workerId);
+    if (!availability.isEnabledFor(skills, row.service_kind)) throw new HomeServiceError(`No estás habilitado para ${kindNoun(row.service_kind)}`, 403);
+    const settings = await getSettings();
+    const w = availability.serviceWindow(row, settings);
+    const agenda = await availability.getAgenda(pool, [workerId], w?.date, settings);
+    return AVAILABLE_FIELDS(row, conflictSummary(w, agenda.get(workerId) || [], settings.travel_buffer_minutes));
+  }
+  throw new HomeServiceError(row.worker_id ? 'Este servicio ya fue tomado por otro repartidor' : 'Este servicio ya no está disponible', 404, 'NOT_AVAILABLE');
 };
 
 const lockWorkerRequest = async (client, id, workerId) => {
@@ -1178,22 +1528,122 @@ const lockWorkerRequest = async (client, id, workerId) => {
   return current;
 };
 
+/**
+ * Aceptar un servicio publicado. Solo uno lo obtiene aunque varios acepten a la vez:
+ * fila bloqueada + UPDATE condicionado a worker_id IS NULL.
+ */
+const acceptService = async (id, user) => withTransaction(async (client) => {
+  await lockWorkerAgenda(client, user.id);
+  const current = await lockRequest(client, id);
+  if (current.worker_id === user.id && WORKER_BUSY_STATUSES.includes(current.status)) {
+    return { alreadyMine: true, previousStatus: current.status, kind: current.service_kind };
+  }
+  if (current.worker_id) throw new HomeServiceError('Otro repartidor ya aceptó este servicio', 409, 'TAKEN');
+  if (current.status !== 'CONFIRMADO' || !current.is_published) throw new HomeServiceError('Este servicio ya no está disponible', 409, 'NOT_AVAILABLE');
+
+  let worker;
+  try {
+    worker = await availability.requireWorker(client, user.id, current.service_kind);
+  } catch (error) {
+    if (error.code === 'WORKER_NOT_ENABLED') throw new HomeServiceError(`No estás habilitado para ${kindNoun(current.service_kind)}. Consulta con Gerencia.`, 403, 'WORKER_NOT_ENABLED');
+    throw error;
+  }
+  const serviceDate = toDateString(current.scheduled_date) || toDateString(current.preferred_date);
+  if (serviceDate && serviceDate < limaToday()) throw new HomeServiceError('La fecha de este servicio ya pasó. Comunícate con la oficina.', 409);
+
+  const settings = await getSettings(client);
+  await availability.assertNoConflicts(client, { workerId: user.id, request: current, settings });
+
+  const { rowCount } = await client.query(`
+    UPDATE home_service_requests
+    SET worker_id = $2, status = 'ASIGNADO', assigned_by = $2, assigned_at = NOW(), accepted_via = 'APP',
+        is_published = false, attention_confirmed_at = NULL,
+        user_id_modification = $2, date_time_modification = NOW()
+    WHERE id = $1 AND worker_id IS NULL AND status = 'CONFIRMADO'
+  `, [id, user.id]);
+  if (!rowCount) throw new HomeServiceError('Otro repartidor ya aceptó este servicio', 409, 'TAKEN');
+  await addEvent(client, id, {
+    type: 'ASIGNACION', from: 'CONFIRMADO', to: 'ASIGNADO',
+    message: `Aceptado por ${worker.full_name} desde la App`,
+    userId: user.id, role: user.role
+  });
+  return { previousStatus: 'CONFIRMADO', workerId: user.id, workerName: worker.full_name, kind: current.service_kind };
+});
+
+/** Devolver el servicio (no puede atenderlo) indicando el motivo: vuelve a la oficina para reasignarlo */
+const returnService = async (id, user, reasonIn) => withTransaction(async (client) => {
+  const current = await lockWorkerRequest(client, id, user.id);
+  if (!WORKER_RETURNABLE.includes(current.status)) {
+    throw new HomeServiceError('Ya iniciaste el servicio: si no puedes terminarlo, comunícate con la oficina.', 409);
+  }
+  const reason = cleanText(reasonIn, 300);
+  if (reason.length < 5) throw new HomeServiceError('Cuéntanos el motivo para devolver el servicio');
+  await client.query(`
+    UPDATE home_service_requests
+    SET worker_id = NULL, status = 'CONFIRMADO', is_published = false, published_at = NULL, published_by = NULL,
+        assigned_by = NULL, assigned_at = NULL, accepted_via = NULL,
+        attention_confirmed_at = NULL, on_the_way_at = NULL, arrived_at = NULL,
+        return_count = return_count + 1, last_return_reason = $2, last_returned_at = NOW(), last_returned_by = $3,
+        user_id_modification = $3, date_time_modification = NOW()
+    WHERE id = $1
+  `, [id, reason, user.id]);
+  await addEvent(client, id, {
+    type: 'DEVUELTO', from: current.status, to: 'CONFIRMADO',
+    message: `Devuelto por el repartidor: ${reason}`,
+    userId: user.id, role: user.role
+  });
+  const { rows: nameRows } = await client.query('SELECT full_name FROM users WHERE id = $1', [user.id]);
+  return { previousStatus: current.status, workerId: user.id, workerName: nameRows[0]?.full_name || null, reason, kind: current.service_kind };
+});
+
+/** Confirmar atención: el repartidor avisa que atenderá el servicio en la fecha programada */
+const confirmAttention = async (id, user) => withTransaction(async (client) => {
+  const current = await lockWorkerRequest(client, id, user.id);
+  if (current.status !== 'ASIGNADO') throw new HomeServiceError('El servicio no está en estado Asignado', 409);
+  if (current.attention_confirmed_at) return { already: true };
+  await client.query(`
+    UPDATE home_service_requests SET attention_confirmed_at = NOW(), user_id_modification = $2, date_time_modification = NOW()
+    WHERE id = $1
+  `, [id, user.id]);
+  await addEvent(client, id, { type: 'ATENCION', message: 'El repartidor confirmó que atenderá el servicio', userId: user.id, role: user.role });
+  return { previousStatus: 'ASIGNADO' };
+});
+
 const markOnTheWay = async (id, user) => withTransaction(async (client) => {
   const current = await lockWorkerRequest(client, id, user.id);
   if (current.status !== 'ASIGNADO') throw new HomeServiceError('El servicio no está en estado Asignado', 409);
   await client.query(`
-    UPDATE home_service_requests SET status = 'EN_CAMINO', on_the_way_at = NOW(), user_id_modification = $2, date_time_modification = NOW()
+    UPDATE home_service_requests
+    SET status = 'EN_CAMINO', on_the_way_at = NOW(), attention_confirmed_at = COALESCE(attention_confirmed_at, NOW()),
+        user_id_modification = $2, date_time_modification = NOW()
     WHERE id = $1
   `, [id, user.id]);
-  await addEvent(client, id, { type: 'ESTADO', from: 'ASIGNADO', to: 'EN_CAMINO', message: 'El trabajador va en camino', userId: user.id, role: user.role });
+  await addEvent(client, id, { type: 'ESTADO', from: 'ASIGNADO', to: 'EN_CAMINO', message: 'El repartidor va en camino', userId: user.id, role: user.role });
   return { previousStatus: 'ASIGNADO' };
+});
+
+/** Llegué al domicilio */
+const markArrived = async (id, user) => withTransaction(async (client) => {
+  const current = await lockWorkerRequest(client, id, user.id);
+  if (!['ASIGNADO', 'EN_CAMINO'].includes(current.status)) throw new HomeServiceError('El servicio no está en camino', 409);
+  await client.query(`
+    UPDATE home_service_requests
+    SET status = 'EN_DOMICILIO', arrived_at = NOW(), attention_confirmed_at = COALESCE(attention_confirmed_at, NOW()),
+        user_id_modification = $2, date_time_modification = NOW()
+    WHERE id = $1
+  `, [id, user.id]);
+  await addEvent(client, id, { type: 'ESTADO', from: current.status, to: 'EN_DOMICILIO', message: 'El repartidor llegó al domicilio', userId: user.id, role: user.role });
+  return { previousStatus: current.status };
 });
 
 const startService = async (id, user) => withTransaction(async (client) => {
   const current = await lockWorkerRequest(client, id, user.id);
-  if (!['ASIGNADO', 'EN_CAMINO'].includes(current.status)) throw new HomeServiceError('El servicio no se puede iniciar en su estado actual', 409);
+  if (!['ASIGNADO', 'EN_CAMINO', 'EN_DOMICILIO'].includes(current.status)) throw new HomeServiceError('El servicio no se puede iniciar en su estado actual', 409);
   await client.query(`
-    UPDATE home_service_requests SET status = 'EN_PROCESO', started_at = NOW(), user_id_modification = $2, date_time_modification = NOW()
+    UPDATE home_service_requests
+    SET status = 'EN_PROCESO', started_at = NOW(), arrived_at = COALESCE(arrived_at, NOW()),
+        attention_confirmed_at = COALESCE(attention_confirmed_at, NOW()),
+        user_id_modification = $2, date_time_modification = NOW()
     WHERE id = $1
   `, [id, user.id]);
   await addEvent(client, id, { type: 'ESTADO', from: current.status, to: 'EN_PROCESO', message: 'Servicio iniciado', userId: user.id, role: user.role });
@@ -1209,13 +1659,13 @@ const addWorkerPhoto = async (id, user, slotIn, file) => {
   // Validación previa (antes de subir a S3)
   const pre = await getRequestRow(id);
   if (!pre || pre.worker_id !== user.id) throw new HomeServiceError('Este servicio no está asignado a ti', 403);
-  if (pre.status !== 'EN_PROCESO') throw new HomeServiceError('Las fotos se registran con el servicio iniciado', 409);
+  if (!WORKER_PHOTO_STATUSES.includes(pre.status)) throw new HomeServiceError('Las fotos se registran en el domicilio o con el servicio iniciado', 409);
   if ((pre[column] || []).length >= MAX_PHOTOS_PER_SLOT) throw new HomeServiceError(`Máximo ${MAX_PHOTOS_PER_SLOT} fotos del ${slot === 'ANTES' ? 'antes' : 'después'}`, 409);
 
   const url = await uploadImage(`home_services/request_${id}/${slot.toLowerCase()}`, file);
   return withTransaction(async (client) => {
     const current = await lockWorkerRequest(client, id, user.id);
-    if (current.status !== 'EN_PROCESO') throw new HomeServiceError('Las fotos se registran con el servicio iniciado', 409);
+    if (!WORKER_PHOTO_STATUSES.includes(current.status)) throw new HomeServiceError('Las fotos se registran en el domicilio o con el servicio iniciado', 409);
     const list = Array.isArray(current[column]) ? current[column] : [];
     if (list.length >= MAX_PHOTOS_PER_SLOT) throw new HomeServiceError(`Máximo ${MAX_PHOTOS_PER_SLOT} fotos por grupo`, 409);
     const next = [...list, { url, at: new Date().toISOString() }];
@@ -1229,27 +1679,59 @@ const removeWorkerPhoto = async (id, user, slotIn, url) => withTransaction(async
   const column = PHOTO_SLOTS[slot];
   if (!column) throw new HomeServiceError('Foto no válida');
   const current = await lockWorkerRequest(client, id, user.id);
-  if (current.status !== 'EN_PROCESO') throw new HomeServiceError('Solo se pueden quitar fotos con el servicio en proceso', 409);
+  if (!WORKER_PHOTO_STATUSES.includes(current.status)) throw new HomeServiceError('Solo se pueden quitar fotos con el servicio en atención', 409);
   const list = Array.isArray(current[column]) ? current[column] : [];
   const next = list.filter((photo) => photo.url !== url);
   await client.query(`UPDATE home_service_requests SET ${column} = $2::jsonb, date_time_modification = NOW() WHERE id = $1`, [id, JSON.stringify(next)]);
   return { slot, photos: next };
 });
 
-/** Finalizar: materiales, observaciones y pago recibido (entra a la caja abierta del trabajador) */
+/**
+ * Finalizar: trabajo realizado, observaciones, ayudante y horas (mano de obra según tarifas)
+ * y el pago recibido (entra a la caja abierta del repartidor si está autorizado a cobrar).
+ */
 const finishService = async (id, user, payload) => withTransaction(async (client) => {
   const current = await lockWorkerRequest(client, id, user.id);
   if (current.status !== 'EN_PROCESO') throw new HomeServiceError('Primero marca «Servicio iniciado»', 409);
   if (!Array.isArray(current.after_photos) || current.after_photos.length === 0) {
     throw new HomeServiceError('Agrega al menos una foto de cómo quedó la cocina (después)');
   }
-  const materials = normalizeMaterials(payload.materials);
-  const materialsCost = round2(materials.reduce((sum, m) => sum + Number(m.cost || 0), 0));
+  const { rows: pendingRows } = await client.query(
+    "SELECT COUNT(*)::int AS n FROM home_service_items WHERE request_id = $1 AND status = 'active' AND approval_status = 'PENDIENTE'",
+    [id]
+  );
+  if (pendingRows[0].n > 0) {
+    throw new HomeServiceError('Tienes productos esperando la aprobación de la oficina. Espera la respuesta o quítalos para finalizar.', 409, 'PENDING_APPROVALS');
+  }
+  const workDone = cleanMultiline(payload.work_done, 1500) || null;
+  if (current.service_kind === 'MANTENIMIENTO_REPARACION' && (!workDone || workDone.length < 5)) {
+    throw new HomeServiceError('Describe el trabajo realizado');
+  }
   const workerNotes = cleanMultiline(payload.worker_notes, 1500) || null;
+
+  // Compatibilidad con la versión anterior de la App (materiales en texto libre)
+  if (Array.isArray(payload.materials)) {
+    for (const material of payload.materials.slice(0, 30)) {
+      const name = cleanText(material?.name, 120);
+      if (!name) continue;
+      const total = parseMoney(material?.cost, `el costo de "${name}"`) ?? 0;
+      await client.query(`
+        INSERT INTO home_service_items (request_id, source, name, quantity, unit_cost, total_cost, approval_status, request_note, registered_role, user_id_registration)
+        VALUES ($1, 'EXTERNO', $2, 1, $3, $3, 'APROBADO', $4, $5, $6)
+      `, [id, name, total, material?.quantity ? `Cantidad: ${cleanText(material.quantity, 60)}` : null, user.role, user.id]);
+    }
+  }
+
+  const settings = await getSettings(client);
+  await costs.applyLaborOnFinish(client, current, settings, payload);
 
   let payment = null;
   const paymentIn = payload.payment || {};
   if (paymentIn.received === true) {
+    const skills = await availability.getWorkerSkills(user.id, client);
+    if (!skills.can_collect) {
+      throw new HomeServiceError('No tienes autorización para registrar cobros de servicios. Marca «No cobré» y la oficina registrará el pago.', 403, 'CANNOT_COLLECT');
+    }
     const input = validatePaymentInput(paymentIn, current);
     const cashRegisterId = await cashRegisterModel.requireOpenRegisterForCollection(
       user.id,
@@ -1262,10 +1744,11 @@ const finishService = async (id, user, payload) => withTransaction(async (client
 
   await client.query(`
     UPDATE home_service_requests
-    SET status = 'FINALIZADO', finished_at = NOW(), materials = $2::jsonb, materials_cost = $3, worker_notes = $4,
-        user_id_modification = $5, date_time_modification = NOW()
+    SET status = 'FINALIZADO', finished_at = NOW(), work_done = $2, worker_notes = $3,
+        user_id_modification = $4, date_time_modification = NOW()
     WHERE id = $1
-  `, [id, JSON.stringify(materials), materialsCost, workerNotes, user.id]);
+  `, [id, workDone, workerNotes, user.id]);
+  await costs.recalcCosts(client, id);
   await addEvent(client, id, {
     type: 'ESTADO', from: 'EN_PROCESO', to: 'FINALIZADO',
     message: payment ? `Servicio finalizado · cobró ${formatMoney(payment.amount)} (${payment.method})` : 'Servicio finalizado · pago pendiente',
@@ -1283,105 +1766,131 @@ const getReports = async (query = {}) => {
   const dateTo = isValidDate(query.date_to) ? query.date_to : today;
   const dateFrom = isValidDate(query.date_from) ? query.date_from : `${dateTo.slice(0, 7)}-01`;
   if (dateFrom > dateTo) throw new HomeServiceError('La fecha inicial no puede ser mayor que la final');
-  const params = [dateFrom, dateTo];
-  const finishedWhere = `r.status = 'FINALIZADO' AND (r.finished_at AT TIME ZONE 'America/Lima')::date BETWEEN $1::date AND $2::date`;
-  const priceExpr = 'COALESCE(r.agreed_price, r.estimated_price, 0)';
+  const group = REPORT_GROUPS.includes(query.group) ? query.group : 'day';
+  const kind = KIND_CODES.includes(query.service_kind) ? query.service_kind : null;
+  const workerId = toInt(query.worker_id);
+  const zone = cleanText(query.zone, 80) || null;
 
-  const [requests, finished, collected, byCleaning, byKitchen, byWorker, series, pending, byMethod] = await Promise.all([
+  const params = [dateFrom, dateTo];
+  const add = (value) => {
+    params.push(value);
+    return `$${params.length}`;
+  };
+  let scope = '';
+  if (kind) scope += ` AND r.service_kind = ${add(kind)}`;
+  if (workerId) scope += ` AND r.worker_id = ${add(workerId)}`;
+  if (zone) scope += ` AND COALESCE(r.service_zone, r.district, '') ILIKE ${add(`%${zone}%`)}`;
+
+  const finishedWhere = `r.status = 'FINALIZADO' AND (r.finished_at AT TIME ZONE 'America/Lima')::date BETWEEN $1::date AND $2::date ${scope}`;
+  const priceExpr = 'COALESCE(r.agreed_price, r.estimated_price, 0)';
+  const costExpr = '(r.materials_cost + r.labor_cost + r.other_costs)';
+  const sums = `
+    COUNT(*)::int AS count,
+    COALESCE(SUM(${priceExpr}), 0) AS billed,
+    COALESCE(SUM(r.materials_cost), 0) AS items,
+    COALESCE(SUM(r.labor_cost), 0) AS labor,
+    COALESCE(SUM(r.other_costs), 0) AS other_costs,
+    COALESCE(SUM(${costExpr}), 0) AS costs
+  `;
+
+  const [requests, finished, collected, byKind, byWork, byWorker, byZone, series, pending, byMethod] = await Promise.all([
     pool.query(`
       SELECT r.status, COUNT(*)::int AS count
       FROM home_service_requests r
-      WHERE (r.date_time_registration AT TIME ZONE 'America/Lima')::date BETWEEN $1::date AND $2::date
+      WHERE (r.date_time_registration AT TIME ZONE 'America/Lima')::date BETWEEN $1::date AND $2::date ${scope}
       GROUP BY r.status
     `, params),
-    pool.query(`
-      SELECT COUNT(*)::int AS count,
-             COALESCE(SUM(${priceExpr}), 0) AS billed,
-             COALESCE(SUM(r.materials_cost), 0) AS materials,
-             COALESCE(SUM(r.other_costs), 0) AS other_costs
-      FROM home_service_requests r WHERE ${finishedWhere}
-    `, params),
+    pool.query(`SELECT ${sums} FROM home_service_requests r WHERE ${finishedWhere}`, params),
     pool.query(`
       SELECT COALESCE(SUM(p.amount), 0) AS collected, COUNT(*)::int AS payments
       FROM home_service_payments p
-      WHERE p.status = 'active' AND (p.paid_at AT TIME ZONE 'America/Lima')::date BETWEEN $1::date AND $2::date
+      JOIN home_service_requests r ON r.id = p.request_id
+      WHERE p.status = 'active' AND (p.paid_at AT TIME ZONE 'America/Lima')::date BETWEEN $1::date AND $2::date ${scope}
     `, params),
     pool.query(`
-      SELECT r.cleaning_type AS code, MAX(r.cleaning_type_label) AS label, COUNT(*)::int AS count,
-             COALESCE(SUM(${priceExpr}), 0) AS billed,
-             COALESCE(SUM(r.materials_cost + r.other_costs), 0) AS costs
+      SELECT r.service_kind AS code, ${sums}
       FROM home_service_requests r WHERE ${finishedWhere}
-      GROUP BY r.cleaning_type ORDER BY count DESC
+      GROUP BY r.service_kind ORDER BY count DESC
     `, params),
     pool.query(`
-      SELECT r.kitchen_type AS code, MAX(r.kitchen_type_label) AS label, COUNT(*)::int AS count,
-             COALESCE(SUM(${priceExpr}), 0) AS billed
+      SELECT r.service_kind AS kind,
+             COALESCE(CASE WHEN r.service_kind = 'MANTENIMIENTO_REPARACION' THEN r.work_type ELSE r.cleaning_type END, 'OTRO') AS code,
+             MAX(CASE WHEN r.service_kind = 'MANTENIMIENTO_REPARACION' THEN r.work_type_label ELSE r.cleaning_type_label END) AS label,
+             ${sums}
       FROM home_service_requests r WHERE ${finishedWhere}
-      GROUP BY r.kitchen_type ORDER BY count DESC
+      GROUP BY 1, 2 ORDER BY count DESC
     `, params),
     pool.query(`
-      SELECT r.worker_id AS id, COALESCE(MAX(w.full_name), 'Sin trabajador') AS name, COUNT(*)::int AS count,
-             COALESCE(SUM(${priceExpr}), 0) AS billed,
-             COALESCE(SUM(r.materials_cost + r.other_costs), 0) AS costs,
-             COALESCE(SUM(r.amount_paid), 0) AS paid
+      SELECT r.worker_id AS id, COALESCE(MAX(w.full_name), 'Sin repartidor') AS name, ${sums},
+             COALESCE(SUM(r.amount_paid), 0) AS paid,
+             COUNT(*) FILTER (WHERE r.service_kind = 'MANTENIMIENTO_REPARACION')::int AS maintenance_count,
+             COUNT(*) FILTER (WHERE r.service_kind = 'LAVADO_COCINA')::int AS cleaning_count,
+             COALESCE(ROUND(AVG(EXTRACT(EPOCH FROM (r.finished_at - r.started_at)) / 60) FILTER (WHERE r.started_at IS NOT NULL)), 0)::int AS avg_minutes
       FROM home_service_requests r LEFT JOIN users w ON w.id = r.worker_id
       WHERE ${finishedWhere}
       GROUP BY r.worker_id ORDER BY count DESC
     `, params),
     pool.query(`
-      SELECT to_char((r.finished_at AT TIME ZONE 'America/Lima')::date, 'YYYY-MM-DD') AS day,
-             COUNT(*)::int AS count, COALESCE(SUM(${priceExpr}), 0) AS billed,
-             COALESCE(SUM(r.materials_cost + r.other_costs), 0) AS costs
+      SELECT COALESCE(NULLIF(r.service_zone, ''), NULLIF(r.district, ''), 'Sin zona') AS label, ${sums}
+      FROM home_service_requests r WHERE ${finishedWhere}
+      GROUP BY 1 ORDER BY count DESC
+      LIMIT 30
+    `, params),
+    pool.query(`
+      SELECT to_char(date_trunc('${group}', (r.finished_at AT TIME ZONE 'America/Lima'))::date, 'YYYY-MM-DD') AS period, ${sums}
       FROM home_service_requests r WHERE ${finishedWhere}
       GROUP BY 1 ORDER BY 1
     `, params),
     pool.query(`
       SELECT COUNT(*)::int AS count, COALESCE(SUM(${priceExpr} - r.amount_paid), 0) AS amount
       FROM home_service_requests r
-      WHERE r.status = 'FINALIZADO' AND ${priceExpr} - r.amount_paid > 0.005
-    `),
+      WHERE r.status = 'FINALIZADO' AND ${priceExpr} - r.amount_paid > 0.005 ${scope.replace(/\$(\d+)/g, (m, n) => `$${Number(n) - 2}`)}
+    `, params.slice(2)),
     pool.query(`
       SELECT p.payment_method AS method, COALESCE(SUM(p.amount), 0) AS amount, COUNT(*)::int AS count
       FROM home_service_payments p
-      WHERE p.status = 'active' AND (p.paid_at AT TIME ZONE 'America/Lima')::date BETWEEN $1::date AND $2::date
+      JOIN home_service_requests r ON r.id = p.request_id
+      WHERE p.status = 'active' AND (p.paid_at AT TIME ZONE 'America/Lima')::date BETWEEN $1::date AND $2::date ${scope}
       GROUP BY p.payment_method ORDER BY amount DESC
     `, params)
   ]);
 
   const statusCounts = Object.fromEntries(Object.keys(STATUS_LABELS).map((s) => [s, 0]));
   for (const row of requests.rows) statusCounts[row.status] = row.count;
-  const f = finished.rows[0];
-  const billed = round2(f.billed);
-  const costs = round2(Number(f.materials) + Number(f.other_costs));
-  const num = (rows, keys) => rows.map((row) => {
+  const money = (row) => {
     const out = { ...row };
-    for (const k of keys) out[k] = round2(row[k]);
+    for (const k of ['billed', 'items', 'labor', 'other_costs', 'costs', 'paid', 'amount']) {
+      if (out[k] !== undefined) out[k] = round2(out[k]);
+    }
+    if (out.billed !== undefined && out.costs !== undefined) {
+      out.profit = round2(out.billed - out.costs);
+      out.margin = out.billed > 0 ? round2((out.profit / out.billed) * 100) : null;
+    }
     return out;
-  });
+  };
+  const f = money(finished.rows[0]);
 
   return {
-    range: { date_from: dateFrom, date_to: dateTo },
+    range: { date_from: dateFrom, date_to: dateTo, group },
+    filters: { service_kind: kind, worker_id: workerId, zone },
     requests: {
       total: Object.values(statusCounts).reduce((a, b) => a + b, 0),
       by_status: statusCounts
     },
     finished: {
-      count: f.count,
-      billed,
-      materials: round2(f.materials),
-      other_costs: round2(f.other_costs),
-      costs,
-      profit: round2(billed - costs),
-      margin: billed > 0 ? round2(((billed - costs) / billed) * 100) : 0,
-      average_ticket: f.count ? round2(billed / f.count) : 0
+      ...f,
+      materials: f.items,
+      average_ticket: f.count ? round2(f.billed / f.count) : 0,
+      average_profit: f.count ? round2(f.profit / f.count) : 0
     },
     collected: { amount: round2(collected.rows[0].collected), payments: collected.rows[0].payments },
     pending_collection: { count: pending.rows[0].count, amount: round2(pending.rows[0].amount) },
-    by_cleaning_type: num(byCleaning.rows, ['billed', 'costs']).map((r) => ({ ...r, profit: round2(r.billed - r.costs) })),
-    by_kitchen_type: num(byKitchen.rows, ['billed']),
-    by_worker: num(byWorker.rows, ['billed', 'costs', 'paid']).map((r) => ({ ...r, profit: round2(r.billed - r.costs) })),
-    by_method: num(byMethod.rows, ['amount']),
-    series: num(series.rows, ['billed', 'costs']).map((r) => ({ ...r, profit: round2(r.billed - r.costs) }))
+    by_kind: byKind.rows.map(money).map((r) => ({ ...r, label: kindLabel(r.code) })),
+    by_work: byWork.rows.map(money).map((r) => ({ ...r, kind_label: kindLabel(r.kind), label: r.label || 'Sin tipo' })),
+    by_worker: byWorker.rows.map(money),
+    by_zone: byZone.rows.map(money),
+    by_method: byMethod.rows.map(money),
+    series: series.rows.map(money)
   };
 };
 
@@ -1392,6 +1901,7 @@ module.exports = {
   // configuración
   getSettings,
   updateSettings,
+  getZoneSuggestions,
   getClientCatalog,
   // lecturas
   getRequestRow,
@@ -1406,19 +1916,25 @@ module.exports = {
   acceptPrice,
   cancelByCustomer,
   // gerencia / base
+  createByStaff,
   startEvaluation,
   setPrice,
   confirmRequest,
   scheduleRequest,
+  updateDetails,
   cancelByStaff,
   updateStaffNotes,
-  updateCosts,
   registerPayment,
   voidPayment,
-  // trabajador
+  // repartidor
   listForWorker,
+  workerCounters,
   getForWorker,
+  acceptService,
+  returnService,
+  confirmAttention,
   markOnTheWay,
+  markArrived,
   startService,
   addWorkerPhoto,
   removeWorkerPhoto,
